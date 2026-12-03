@@ -8,5 +8,5 @@ mkdir -p "$AUTH_DIR"
 exec docker run -it --rm \
   --hostname devbox \
   -v "$AUTH_DIR:/home/agent/.gemini/antigravity-cli" \
-  "${PI_SANDBOX_IMAGE:-pi-sandbox:latest}" \
+  "${AGENT_HARNESS_IMAGE:-agent-harness:latest}" \
   agy

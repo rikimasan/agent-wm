@@ -886,10 +886,7 @@ impl SurfaceDriver {
             ("native".to_string(), None, Some(rd), Some(sock))
         } else {
             let cname = format!("blind-wm-{}-{}", std::process::id(), now_ms());
-            let image = env::var("PI_SANDBOX_IMAGE")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "pi-sandbox:latest".into());
+            let image = harness_core::wm_client::default_image();
             let out = Command::new("docker")
                 .args([
                     "run",

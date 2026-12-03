@@ -29,7 +29,7 @@ to see what happened when they did.
 
 ```bash
 cargo build --release -p harness-cli                     # agent-harness, blind-check, data-probe
-docker build -t pi-sandbox:latest -f sandbox/Dockerfile .  # agent-wm + agent runtimes; runs all Rust tests
+docker build -t agent-harness:latest -f sandbox/Dockerfile .  # portable environment: agent-wm + agent runtimes; runs all Rust tests
 ```
 
 The `bin/` wrappers find the release binaries; put `bin/` on your `PATH` (or `npm install -g .`).

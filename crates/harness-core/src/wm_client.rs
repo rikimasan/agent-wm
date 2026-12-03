@@ -474,6 +474,15 @@ fn remove_backend(rec: &WmSessionRecord) -> Result<(), String> {
     Ok(())
 }
 
+/// The portable environment image (`sandbox/Dockerfile`): `$AGENT_HARNESS_IMAGE`, else
+/// `agent-harness:latest`. The one place this default is decided.
+pub fn default_image() -> String {
+    env::var("AGENT_HARNESS_IMAGE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "agent-harness:latest".into())
+}
+
 /// The host's IANA timezone (`TZ`, else the `/etc/localtime` link target), so clocks inside the
 /// workspace match the person using it. The image itself carries no timezone (UTC).
 fn host_timezone() -> Option<String> {
@@ -997,8 +1006,7 @@ pub fn start_wm_session(opts: &StartWmOptions, package_root: &Path) -> Result<Va
             let image = opts
                 .docker_image
                 .clone()
-                .or_else(|| env::var("PI_SANDBOX_IMAGE").ok().filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| "pi-sandbox:latest".into());
+                .unwrap_or_else(default_image);
             let mut fresh = WmSessionRecord {
                 name: name.to_string(),
                 backend: if bin.is_some() { "native".into() } else { "docker".into() },
@@ -1288,8 +1296,7 @@ pub fn open_agent_harness_workspace(
         .into_owned();
     let image = docker_image
         .map(String::from)
-        .or_else(|| env::var("PI_SANDBOX_IMAGE").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "pi-sandbox:latest".into());
+        .unwrap_or_else(default_image);
     if isolated {
         let _ = stop_wm_session(name);
     } else if let Ok(Some(existing)) = load_record(name) {

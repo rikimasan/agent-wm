@@ -30,8 +30,8 @@ cp "$TMP_CFG/application_default_credentials.json" "$ADC_OUT"
 chmod 600 "$ADC_OUT"
 
 echo "Saved Colab credentials to ${ADC_OUT}"
-echo "Verifying inside pi-sandbox:latest via \`colab usage\`..."
+echo "Verifying inside ${AGENT_HARNESS_IMAGE:-agent-harness:latest} via \`colab usage\`..."
 docker run --rm \
   -v "${ADC_OUT}:/home/agent/.colab-adc.json:ro" \
   -e "GOOGLE_APPLICATION_CREDENTIALS=/home/agent/.colab-adc.json" \
-  pi-sandbox:latest colab usage
+  ${AGENT_HARNESS_IMAGE:-agent-harness:latest} colab usage
