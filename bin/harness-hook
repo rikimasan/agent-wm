@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+for CAND in \
+  "$ROOT/target/release/harness-hook" \
+  "/usr/local/bin/harness-hook" \
+  "$ROOT/target/debug/harness-hook"; do
+  if [ -x "$CAND" ]; then
+    exec "$CAND" "$@"
+  fi
+done
+echo "harness-hook native binary not found. Run: cargo build --release -p harness-cli" >&2
+exit 1

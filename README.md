@@ -1,0 +1,70 @@
+# agent-wm
+
+A Wayland desktop that people and AI agents use through the same surface, plus the tooling
+to see what happened when they did.
+
+> **Status: early and experimental.** Built and used by one developer; interfaces change
+> without notice. No license has been granted yet: the code is public to read, but all rights
+> are reserved.
+
+## What's here
+
+| Component | What it is |
+|---|---|
+| `wm/` — **agent-wm** | A [Smithay](https://github.com/Smithay/smithay) Wayland compositor. Humans and agents drive the same windows: agents through an HTTP/JSON input API (`/act`: click, drag, scroll, type, keys) and screen capture (`/frame.png`), people through a viewer that forwards their real input. Runs headless in Docker today. |
+| `macos/`, `wm/src/bin/agent-wm-view.rs` — **viewers** | Thin windows onto an agent-wm screen for macOS (Swift/AppKit) and Linux (Wayland client). They draw nothing of their own and forward raw keyboard/pointer input, so the experience is the same on both. |
+| `agent-harness` | Starts and controls workspaces (`open`, `wm …`), and profiles agent sessions from Claude Code, Codex, pi and agy into flamecharts, token usage and a step-by-step "journey" (`profile`, `sessions`, `models`, `status`). |
+| `blind-check` | Puts a zero-context LLM actor in front of a real surface (a desktop task in agent-wm, a web page, a CLI) and records objective telemetry: actions, reasoning trace, tokens, errors, frames. No LLM grading. |
+| `data-probe` | Profiles whole CSV/TSV/JSON/NDJSON/SQLite files for schema drift, mixed types, late nulls and malformed rows. |
+| `evals/wm-daily/` | Everyday desktop tasks (file tidying, reading receipts, finding a password in a photo) run through `blind-check` against agent-wm, with deterministic checks. |
+
+## Requirements
+
+- Rust 1.85+ (for the CLIs)
+- Docker (agent-wm is built and run inside `sandbox/Dockerfile`)
+- macOS with Xcode command-line tools (`swiftc`) for the macOS viewer, or a Linux Wayland session
+  for `agent-wm-view`
+
+## Build
+
+```bash
+cargo build --release -p harness-cli                     # agent-harness, blind-check, data-probe
+docker build -t pi-sandbox:latest -f sandbox/Dockerfile .  # agent-wm + agent runtimes; runs all Rust tests
+```
+
+The `bin/` wrappers find the release binaries; put `bin/` on your `PATH` (or `npm install -g .`).
+
+## Use
+
+```bash
+agent-harness ~/some/project            # open a workspace on that folder and show it
+agent-harness wm act look --out s.png   # what an agent sees
+agent-harness wm act click 640 400      # what an agent does
+
+agent-harness profile latest --html profile.html   # flamechart + journey of your last agent session
+agent-harness profile fleet --days 14              # usage across sessions
+
+blind-check surface --wm http://127.0.0.1:8088 --task "Find the Wi-Fi password in the photo on the desktop"
+blind-check user --dir .                           # first-time-user trial of a CLI/library
+
+data-probe export.csv events.ndjson
+```
+
+## Tests
+
+```bash
+cargo test -p harness-core -p harness-cli   # host-side Rust tests
+npm test                                    # CLI black-box tests, packaging hygiene, macOS key map
+```
+
+The compositor's tests run inside the Docker build.
+
+## Known limitations
+
+- agent-wm renders on the CPU into a virtual output; there is no DRM/libinput backend yet, so it
+  cannot be a real Linux session compositor.
+- Chromium inside the container runs with `--no-sandbox` (Docker's default profile blocks its
+  sandbox).
+- `agent-harness init` still writes hooks and rule symlinks into global agent config
+  (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`). This is being replaced by harness-owned config
+  for the agents the harness launches; until then, prefer `init --dry-run` to see what it would do.

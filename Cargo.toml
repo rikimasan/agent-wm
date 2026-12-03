@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/harness-core", "crates/harness-cli", "wm"]
+resolver = "2"

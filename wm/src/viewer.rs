@@ -1,0 +1,423 @@
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{IpAddr, TcpListener, TcpStream},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
+};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::{
+    layout::{LayoutMode, ToolbarItem},
+    rpc::{self, Actor},
+    state::WindowInfo,
+    stream::{self, SurfaceTexture},
+};
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Scene {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) frame_seq: u64,
+    pub(crate) layout: LayoutMode,
+    pub(crate) windows: Vec<WindowInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) toolbar: Vec<ToolbarItem>,
+    pub(crate) cursor: Option<Cursor>,
+    pub(crate) last_actor: Option<String>,
+    pub(crate) last_click: Option<Click>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct Cursor {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) actor: Actor,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct Click {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) actor: Actor,
+    pub(crate) seq: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Snapshot {
+    pub(crate) png: Arc<[u8]>,
+    pub(crate) frame_rgba: Arc<[u8]>,
+    pub(crate) frame_width: u32,
+    pub(crate) frame_height: u32,
+    pub(crate) scene: Option<Scene>,
+    pub(crate) surfaces: HashMap<u64, SurfaceTexture>,
+    pub(crate) revision: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Shared {
+    pub(crate) snapshot: Mutex<Snapshot>,
+    pub(crate) changed: Condvar,
+}
+
+pub(crate) struct Viewer(Arc<Shared>);
+
+impl Viewer {
+    pub(crate) fn start(host: IpAddr, port: u16, rpc_tx: rpc::Sender) -> io::Result<Option<Self>> {
+        if port == 0 {
+            return Ok(None);
+        }
+        let listener = TcpListener::bind((host, port))?;
+        let shared = Arc::new(Shared::default());
+        let viewer = Self(shared.clone());
+        thread::Builder::new().name("agent-wm-viewer".into()).spawn(move || {
+            for stream in listener.incoming() {
+                let stream = match stream {
+                    Ok(stream) => stream,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let (shared, tx) = (shared.clone(), rpc_tx.clone());
+                let _ = thread::Builder::new().name("agent-wm-http".into()).spawn(move || {
+                    let _ = serve(stream, &shared, &tx);
+                });
+            }
+        })?;
+        Ok(Some(viewer))
+    }
+
+    fn update(&self, update: impl FnOnce(&mut Snapshot)) {
+        let mut snapshot = self.0.snapshot.lock().unwrap();
+        update(&mut snapshot);
+        snapshot.revision += 1;
+        self.0.changed.notify_all();
+    }
+
+    pub(crate) fn publish(
+        &self,
+        png: Vec<u8>,
+        frame_width: u32,
+        frame_height: u32,
+        frame_rgba: Vec<u8>,
+        scene: Scene,
+        surfaces: HashMap<u64, SurfaceTexture>,
+    ) {
+        self.update(|snapshot| {
+            snapshot.png = png.into();
+            snapshot.frame_width = frame_width;
+            snapshot.frame_height = frame_height;
+            snapshot.frame_rgba = frame_rgba.into();
+            snapshot.scene = Some(scene);
+            snapshot.surfaces = surfaces;
+        });
+    }
+
+    pub(crate) fn move_cursor(&self, cursor: Cursor, click: Option<Click>) {
+        self.update(|snapshot| {
+            if let Some(scene) = &mut snapshot.scene {
+                scene.cursor = Some(cursor);
+                scene.last_click = click;
+            }
+        });
+    }
+
+    pub(crate) fn set_actor(&self, actor: Actor) {
+        self.update(|snapshot| {
+            if let Some(scene) = &mut snapshot.scene {
+                scene.last_actor = Some(actor.as_str().into());
+            }
+        });
+    }
+}
+
+fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    loop {
+        let (mut request, mut header) = (String::new(), String::new());
+        let (mut length, mut host, mut origin, mut conn_header) =
+            (None, String::new(), String::new(), String::new());
+        let mut valid = true;
+        let mut headers = (&mut reader).take(16 * 1024);
+        match headers.read_line(&mut request) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        loop {
+            header.clear();
+            headers.read_line(&mut header)?;
+            if header == "\r\n" || header == "\n" || header.is_empty() {
+                break;
+            }
+            let Some((name, value)) = header.split_once(':') else {
+                valid = false;
+                break;
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" if length.is_none() => {
+                    length = value.trim().parse::<u64>().ok();
+                    valid &= length.is_some();
+                }
+                "content-length" | "transfer-encoding" => valid = false,
+                "host" => host = value.trim().into(),
+                "origin" => origin = value.trim().into(),
+                "connection" => conn_header = value.trim().to_ascii_lowercase(),
+                _ => {}
+            }
+        }
+        drop(headers);
+        let mut words = request.split_whitespace();
+        let method = words.next();
+        let raw_target = words.next();
+        let (path, query) = match raw_target {
+            Some(t) => match t.split_once('?') {
+                Some((p, q)) => (Some(p), Some(q)),
+                None => (Some(t), None),
+            },
+            None => (None, None),
+        };
+        let keep_alive = conn_header == "keep-alive";
+        if !valid {
+            return bad_request(&mut stream, "invalid HTTP headers", false);
+        }
+        match (method, path) {
+            (Some("GET"), Some("/frame.png")) => {
+                let max_w: Option<u32> = query.and_then(|q| {
+                    q.split('&')
+                        .find_map(|kv| kv.strip_prefix("max_w="))
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|&w| w >= 160)
+                });
+                let png = {
+                    let s = shared.snapshot.lock().unwrap();
+                    if let Some(mw) = max_w.filter(|&mw| s.frame_width > mw && s.frame_height > 0 && !s.frame_rgba.is_empty()) {
+                        let out_h = ((u64::from(s.frame_height) * u64::from(mw) + u64::from(s.frame_width) / 2)
+                            / u64::from(s.frame_width))
+                            .max(1) as u32;
+                        let mut scaled = crate::render::Frame::new(mw, out_h);
+                        scaled.blit_rgba_scaled(
+                            &s.frame_rgba,
+                            s.frame_width,
+                            s.frame_height,
+                            crate::layout::Rect {
+                                x: 0,
+                                y: 0,
+                                width: mw as i32,
+                                height: out_h as i32,
+                            },
+                        );
+                        scaled
+                            .png()
+                            .map(Arc::<[u8]>::from)
+                            .unwrap_or_else(|_| s.png.clone())
+                    } else {
+                        s.png.clone()
+                    }
+                };
+                if png.is_empty() {
+                    respond(&mut stream, "503 Service Unavailable", "text/plain", b"Waiting for first frame", keep_alive)?;
+                } else {
+                    respond(&mut stream, "200 OK", "image/png", &png, keep_alive)?;
+                }
+            }
+            (Some("GET"), Some("/frame.rgba")) => {
+                let (rgba, w, h, rev) = {
+                    let s = shared.snapshot.lock().unwrap();
+                    (s.frame_rgba.clone(), s.frame_width, s.frame_height, s.revision)
+                };
+                if rgba.is_empty() || w == 0 || h == 0 {
+                    respond(&mut stream, "503 Service Unavailable", "text/plain", b"Waiting for first frame", keep_alive)?;
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Width: {}\r\nX-Height: {}\r\nX-Revision: {}\r\nCache-Control: no-store\r\nConnection: {}\r\n\r\n",
+                        rgba.len(),
+                        w,
+                        h,
+                        rev,
+                        if keep_alive { "keep-alive" } else { "close" }
+                    )?;
+                    stream.write_all(&rgba)?;
+                }
+            }
+            (Some("GET"), Some("/state.json")) => {
+                let scene = shared.snapshot.lock().unwrap().scene.clone();
+                respond_json(&mut stream, "200 OK", &scene, keep_alive)?;
+            }
+            (Some("GET"), Some("/stream")) => return stream::serve_stream(&mut stream, shared),
+            (Some("GET"), Some(p)) if p.starts_with("/surfaces/") && p.ends_with(".rgba") => {
+                let id_str = &p["/surfaces/".len()..p.len() - ".rgba".len()];
+                let Some(id) = id_str.parse::<u64>().ok() else {
+                    respond(&mut stream, "400 Bad Request", "text/plain", b"Invalid surface id", keep_alive)?;
+                    if !keep_alive { return Ok(()); }
+                    continue;
+                };
+                let surface = shared.snapshot.lock().unwrap().surfaces.get(&id).cloned();
+                if let Some(tex) = surface {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Width: {}\r\nX-Height: {}\r\nX-Surface-Rev: {}\r\nCache-Control: no-store\r\nConnection: {}\r\n\r\n",
+                        tex.rgba.len(),
+                        tex.width,
+                        tex.height,
+                        tex.rev,
+                        if keep_alive { "keep-alive" } else { "close" }
+                    )?;
+                    stream.write_all(&tex.rgba)?;
+                } else {
+                    respond(&mut stream, "404 Not Found", "text/plain", b"Surface not found", keep_alive)?;
+                }
+            }
+            (Some("POST"), Some("/v1/traces")) => {
+                let Some(length) = length.filter(|length| *length <= rpc::MAX_REQUEST_BYTES * 4) else {
+                    return bad_request(&mut stream, "expected an OTLP JSON body of at most 4 MB", false);
+                };
+                let mut body = vec![0; length as usize];
+                if reader.read_exact(&mut body).is_err() {
+                    return bad_request(&mut stream, "incomplete request body", false);
+                }
+                let spans = harness_core::spans::parse_otlp_json(&body);
+                for span in &spans {
+                    harness_core::spans::append_span(span);
+                }
+                respond_json(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({ "partialSuccess": {}, "acceptedSpans": spans.len() }),
+                    keep_alive,
+                )?;
+            }
+            (Some("POST"), Some("/act")) => {
+                if !origin.is_empty()
+                    && !origin
+                        .strip_prefix("http://")
+                        .or_else(|| origin.strip_prefix("https://"))
+                        .is_some_and(|origin| origin.eq_ignore_ascii_case(&host))
+                {
+                    return bad_request(&mut stream, "origin does not match the viewer", false);
+                }
+                let Some(length) = length.filter(|length| *length <= rpc::MAX_REQUEST_BYTES) else {
+                    return bad_request(&mut stream, "expected a JSON body of at most 1 MB", false);
+                };
+                let mut body = vec![0; length as usize];
+                if reader.read_exact(&mut body).is_err() {
+                    return bad_request(&mut stream, "incomplete request body", false);
+                }
+                let request = match rpc::parse_request(&body, true) {
+                    Ok(request) => request,
+                    Err(value) => {
+                        respond_json(&mut stream, "400 Bad Request", &value, keep_alive)?;
+                        if !keep_alive { return Ok(()); }
+                        continue;
+                    }
+                };
+                let (reply, shutdown) = rpc::dispatch(request, tx);
+                respond_json(&mut stream, "200 OK", &reply, keep_alive && !shutdown)?;
+                if shutdown {
+                    let _ = tx.send(rpc::Event::ShutdownDelivered);
+                    return Ok(());
+                }
+            }
+            (Some("GET" | "POST"), _) => {
+                respond(&mut stream, "404 Not Found", "text/plain", b"Not found", keep_alive)?;
+            }
+            _ => {
+                respond(&mut stream, "405 Method Not Allowed", "text/plain", b"Method not allowed", false)?;
+                return Ok(());
+            }
+        }
+        if !keep_alive {
+            return Ok(());
+        }
+    }
+}
+
+fn bad_request(stream: &mut TcpStream, message: &str, keep_alive: bool) -> io::Result<()> {
+    respond_json(stream, "400 Bad Request", &rpc::failure(Value::Null, message), keep_alive)
+}
+
+fn respond_json(
+    stream: &mut TcpStream,
+    status: &str,
+    value: &impl Serialize,
+    keep_alive: bool,
+) -> io::Result<()> {
+    respond(stream, status, "application/json", &serde_json::to_vec(value)?, keep_alive)
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    mime: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn}\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use serde_json::json;
+    use smithay::reexports::calloop::{channel, EventLoop};
+
+    fn post(tx: rpc::Sender, body: &[u8]) -> (String, Value) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let handler = thread::spawn(move || {
+            serve(listener.accept().unwrap().0, &Shared::default(), &tx).unwrap();
+        });
+        write!(client, "POST /act HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+        client.write_all(body).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        handler.join().unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("Content-Type: application/json"));
+        (head.lines().next().unwrap().into(), serde_json::from_str(body).unwrap())
+    }
+
+    #[test]
+    fn post_act_dispatches_layout_with_http_defaults() {
+        let (tx, rx) = channel::channel();
+        let mut event_loop = EventLoop::<bool>::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(rx, |event, _, handled| {
+                let channel::Event::Msg(rpc::Event::Request(request, reply)) = event else { return };
+                assert_eq!(request.id, "http");
+                assert_eq!(request.actor, Actor::Human);
+                let rpc::Operation::Layout { mode } = request.op else { panic!("expected layout") };
+                reply.send(rpc::Reply::Value(rpc::success(request.id, json!({ "layout": mode })))).unwrap();
+                *handled = true;
+            })
+            .unwrap();
+        let http = tx.clone();
+        let client = thread::spawn(move || post(http, br#"{"op":"layout","mode":"stack"}"#));
+        let mut handled = false;
+        event_loop.dispatch(Duration::from_secs(2), &mut handled).unwrap();
+        assert!(handled);
+        assert_eq!(client.join().unwrap(), ("HTTP/1.1 200 OK".into(), json!({"id":"http","ok":true,"layout":"stack"})));
+        let (status, reply) = post(tx, br#"{"id":2,"op":"layout","mode":"grid"}"#);
+        assert_eq!(status, "HTTP/1.1 400 Bad Request");
+        assert_eq!(reply["id"], 2);
+    }
+}

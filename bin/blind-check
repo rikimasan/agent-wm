@@ -1,0 +1,14 @@
+#!/usr/bin/env sh
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+export AGENT_HARNESS_ROOT="$ROOT"
+for CAND in \
+  "$ROOT/target/release/blind-check" \
+  "/usr/local/bin/blind-check" \
+  "$ROOT/target/debug/blind-check"; do
+  if [ -x "$CAND" ]; then
+    exec "$CAND" "$@"
+  fi
+done
+echo "blind-check native binary not found. Run: cargo build --release -p harness-cli" >&2
+exit 1

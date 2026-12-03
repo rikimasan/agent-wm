@@ -1,0 +1,700 @@
+use std::{
+    os::unix::net::UnixStream,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, Value};
+use smithay::{
+    desktop::{PopupGrab, PopupUngrabStrategy},
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::protocol::wl_surface::WlSurface,
+    },
+    utils::SERIAL_COUNTER,
+    wayland::selection::data_device::{
+        current_data_device_selection_userdata, request_data_device_client_selection,
+        set_data_device_selection, SelectionRequestError,
+    },
+};
+
+use harness_core::now_ms;
+
+use crate::{
+    drawer::NATIVE_DRAWER_ID,
+    layout::{LayoutMode, WindowMeta, TOP_BAR_HEIGHT},
+    render,
+    rpc::{self, Actor, Operation, Reply, ReplySender, Request},
+    viewer::Click,
+};
+
+use super::{signal_group, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL};
+
+impl State {
+    pub(super) fn is_tiled(&self) -> bool {
+        self.layout == LayoutMode::Tile
+            && self
+                .windows
+                .iter()
+                .filter(|window| self.mapped(&window.surface))
+                .nth(1)
+                .is_some()
+    }
+
+    pub(super) fn frame_changed(&mut self) {
+        self.frame_seq += 1;
+        self.viewer_dirty = true;
+    }
+
+    fn resolve_point(&self, window_id: Option<u64>, x: f64, y: f64) -> Result<(f64, f64), String> {
+        if let Some(id) = window_id {
+            let win = self.window(id)?;
+            return Ok((f64::from(win.rect.x) + x, f64::from(win.rect.y) + y));
+        }
+        Ok((x, y))
+    }
+
+    pub(super) fn set_layout(&mut self, mode: LayoutMode) {
+        if self.layout == mode {
+            return;
+        }
+        self.layout = mode;
+        if mode == LayoutMode::Tile {
+            self.windows.sort_by_key(|window| window.id);
+        } else if mode == LayoutMode::Stack {
+            if let Some(index) = self.windows.iter().position(|w| Some(w.id) == self.focused) {
+                let window = self.windows.remove(index);
+                self.windows.push(window);
+            }
+        }
+        self.relayout();
+    }
+
+    pub(crate) fn focus_mapped(&mut self, id: u64) {
+        if self.focused == Some(id) {
+            return;
+        }
+        let Some(index) = self
+            .windows
+            .iter()
+            .position(|window| window.id == id && self.mapped(&window.surface))
+        else {
+            return;
+        };
+        let surface = self.windows[index].surface.wl_surface().clone();
+        if self.layout == LayoutMode::Stack {
+            let window = self.windows.remove(index);
+            self.windows.push(window);
+        }
+        self.set_focus(Some((id, surface)));
+    }
+
+    pub(super) fn set_focus(&mut self, focus: Option<(u64, WlSurface)>) {
+        if let Some(mut grab) = self.popup_grab.take() {
+            let _ = grab.ungrab(PopupUngrabStrategy::All);
+            self.clear_popup_grab(&grab);
+        }
+        self.focused = focus.as_ref().map(|(id, _)| *id);
+        if let Some(id) = self.focused {
+            self.focus_history.retain(|h| *h != id);
+            self.focus_history.push(id);
+            if self.focus_history.len() > 64 {
+                self.focus_history.remove(0);
+            }
+        }
+        for window in self
+            .windows
+            .iter()
+            .filter(|window| self.mapped(&window.surface))
+        {
+            window.surface.with_pending_state(|state| {
+                if self.focused == Some(window.id) {
+                    state.states.set(xdg_toplevel::State::Activated);
+                } else {
+                    state.states.unset(xdg_toplevel::State::Activated);
+                }
+            });
+            window.surface.send_pending_configure();
+        }
+        self.keyboard.clone().set_focus(
+            self,
+            focus.map(|(_, surface)| surface),
+            SERIAL_COUNTER.next_serial(),
+        );
+        self.frame_changed();
+    }
+
+    pub(crate) fn has_popup_grab(&self) -> bool {
+        self.popup_grab.is_some()
+    }
+
+    pub(super) fn clear_popup_grab(&mut self, grab: &PopupGrab<Self>) {
+        let serial = grab.serial();
+        if self.keyboard.has_grab(serial) {
+            self.keyboard.clone().unset_grab(self);
+        }
+        if self.pointer.has_grab(serial) {
+            self.pointer
+                .clone()
+                .unset_grab(self, SERIAL_COUNTER.next_serial(), self.time());
+        }
+    }
+
+    pub(super) fn refresh_popup_focus(&mut self) {
+        self.popups.cleanup();
+        let Some(grab) = self.popup_grab.as_ref() else {
+            return;
+        };
+        let focus = grab.current_grab();
+        if grab.has_ended() {
+            let grab = self.popup_grab.take().unwrap();
+            self.clear_popup_grab(&grab);
+        }
+        if focus != self.keyboard.current_focus() {
+            self.keyboard
+                .clone()
+                .set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    pub(super) fn restore_focus(&mut self) {
+        if self.focused.is_some_and(|id| self.window(id).is_ok()) {
+            return;
+        }
+        let recent = self.focus_history.iter().rev().find_map(|id| {
+            self.windows
+                .iter()
+                .find(|w| w.id == *id && self.mapped(&w.surface))
+                .map(|w| (w.id, w.surface.wl_surface().clone()))
+        });
+        let next = recent.or_else(|| {
+            self.windows
+                .iter()
+                .rev()
+                .find(|window| self.mapped(&window.surface))
+                .map(|window| (window.id, window.surface.wl_surface().clone()))
+        });
+        if next.is_some() || self.focused.is_some() {
+            self.set_focus(next);
+        }
+    }
+
+    fn resize(&mut self, id: u64, width: u32, height: u32) -> Result<(), String> {
+        if !render::valid_size(width, height) {
+            return Err("invalid window dimensions".into());
+        }
+        self.window(id)?;
+        let window = self
+            .windows
+            .iter_mut()
+            .find(|window| window.id == id)
+            .unwrap();
+        if self.layout != LayoutMode::Tile {
+            window.rect.width = width as i32;
+            window.rect.height = height as i32;
+            window.surface_rev = window.surface_rev.saturating_add(1);
+        }
+        window.surface.with_pending_state(|state| {
+            state.size = Some((width as i32, height as i32).into());
+            state.fullscreen_output = None;
+            state.states.unset(xdg_toplevel::State::Maximized);
+            state.states.unset(xdg_toplevel::State::Fullscreen);
+        });
+        window.surface.send_configure();
+        self.frame_changed();
+        Ok(())
+    }
+
+    fn clipboard_get(&self) -> crate::Result<Reply> {
+        if let Some(text) = current_data_device_selection_userdata(&self.seat) {
+            return Ok(Reply::Value(json!({ "text": &**text })));
+        }
+        for mime in CLIPBOARD_MIMES {
+            let (stream, writer) = UnixStream::pair()?;
+            match request_data_device_client_selection(&self.seat, mime.into(), writer.into()) {
+                Ok(()) => {
+                    return Ok(Reply::Clipboard {
+                        stream,
+                        latin1: mime == "STRING",
+                    })
+                }
+                Err(SelectionRequestError::InvalidMimetype) => continue,
+                Err(SelectionRequestError::NoSelection) => {
+                    return Ok(Reply::Value(json!({ "text": "" })))
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err("clipboard does not offer text".into())
+    }
+
+    pub(crate) fn request(&mut self, request: Request, response: ReplySender) {
+        let Request { id, actor, op } = request;
+        if self.shutdown_started.is_some() {
+            let _ = response.send(Reply::Value(rpc::failure(
+                id,
+                "compositor is shutting down",
+            )));
+            return;
+        }
+        if self.last_actor.replace(actor) != Some(actor) {
+            if self.is_tiled() && self.focused.is_some() {
+                self.frame_changed();
+            }
+            if let Some(viewer) = &self.viewer {
+                viewer.set_actor(actor);
+            }
+        }
+        let result = match op {
+            Operation::WaitSettle {
+                after_seq,
+                require_change,
+                quiet_ms,
+                timeout_ms,
+            } => {
+                self.waiters.push(Settle {
+                    id,
+                    response,
+                    after_seq: after_seq.unwrap_or(self.frame_seq),
+                    require_change,
+                    started: Instant::now(),
+                    quiet: Duration::from_millis(quiet_ms),
+                    timeout: Duration::from_millis(timeout_ms),
+                });
+                return;
+            }
+            Operation::ClipboardGet => match self.clipboard_get() {
+                Ok(Reply::Value(payload)) => Ok(payload),
+                Ok(reply) => {
+                    let _ = response.send(reply);
+                    return;
+                }
+                Err(error) => Err(error),
+            },
+            Operation::Shutdown => {
+                self.shutdown_started = Some(Instant::now());
+                self.shutdown_delivered = response.send(Reply::Shutdown).is_err();
+                return;
+            }
+            op => {
+                let op_label = op_span_name(&op);
+                let start_ms = now_ms();
+                let t0 = Instant::now();
+                let res = self.execute(op);
+                if let Some((cat, name)) = op_label {
+                    let dur_ms = t0.elapsed().as_millis() as u64;
+                    let ok = res.is_ok();
+                    let is_lifecycle = matches!(
+                        cat,
+                        "wm:spawn" | "wm:close" | "wm:capture" | "wm:layout" | "wm:resize"
+                    );
+                    if !ok || dur_ms >= 1 || is_lifecycle {
+                        let detail = match &res {
+                            Ok(v) => v.to_string().chars().take(160).collect(),
+                            Err(e) => e.to_string(),
+                        };
+                        self.record_wm_span(cat, name, detail, start_ms, dur_ms, ok);
+                    }
+                }
+                res
+            }
+        };
+        let payload = match result {
+            Ok(payload) => rpc::success(id, payload),
+            Err(error) => rpc::failure(id, error),
+        };
+        let _ = response.send(Reply::Value(payload));
+    }
+
+    fn execute(&mut self, op: Operation) -> crate::Result<Value> {
+        match op {
+            Operation::Status => {
+                return Ok(json!({
+                    "width": self.size.0, "height": self.size.1, "frameSeq": self.frame_seq,
+                    "waylandDisplay": self.wayland_display, "layout": self.layout,
+                    "windows": self.windows(),
+                }))
+            }
+            Operation::Layout { mode } => {
+                self.set_layout(mode);
+                return Ok(json!({
+                    "layout": self.layout, "windows": self.windows(),
+                }));
+            }
+            Operation::Spawn {
+                cmd,
+                cwd,
+                env,
+                label,
+                agent_id,
+                status,
+                docked,
+            } => {
+                let pid = self.spawn(&cmd, cwd.as_deref(), env.as_ref())?;
+                let is_docked = docked.unwrap_or(false);
+                if label.is_some() || agent_id.is_some() || status.is_some() || is_docked {
+                    self.pending_spawns.push(PendingSpawn {
+                        pid,
+                        meta: WindowMeta { label, agent_id, status, docked: is_docked },
+                        workspace: self.active_workspace,
+                    });
+                }
+                return Ok(json!({ "pid": pid }));
+            }
+            Operation::SetDashboardUrl { url } => {
+                self.workspace_chrome = !url.trim().is_empty();
+                self.dashboard_url = (!url.trim().is_empty()).then_some(url);
+                self.relayout();
+                return Ok(json!({ "dashboardUrl": self.dashboard_url, "toolbar": self.toolbar() }));
+            }
+            Operation::Capture {
+                out_path,
+                window_id,
+                base64,
+            } => {
+                return self.capture(window_id, out_path.as_deref(), base64);
+            }
+            Operation::Click {
+                x,
+                y,
+                window_id,
+                button,
+                count,
+                modifiers,
+            } => {
+                if !(1..=64).contains(&count) {
+                    return Err("click count must be between 1 and 64".into());
+                }
+                // 1. Command Palette overlay captures clicks when open
+                if window_id.is_none() && self.palette.open {
+                    if let Some(maybe_action) = self.palette.handle_click(x, y) {
+                        self.frame_changed();
+                        if let Some(act) = maybe_action {
+                            return self.execute_palette_action(act);
+                        }
+                        return Ok(json!({ "x": x, "y": y, "palette": self.palette.open }));
+                    }
+                }
+                // 2. Top status bar
+                if window_id.is_none() && self.has_workspace_chrome() && y < f64::from(TOP_BAR_HEIGHT) {
+                    if let Some(item) = self.toolbar().into_iter().find(|it| {
+                        x >= f64::from(it.x)
+                            && x < f64::from(it.x + it.width)
+                            && y >= f64::from(it.y)
+                            && y < f64::from(it.y + it.height)
+                    }) {
+                        return self.handle_toolbar_action(&item.id);
+                    }
+                    return Ok(json!({ "x": x, "y": y, "toolbar": true }));
+                }
+                // 3. System Timeline drawer overlay
+                if self.drawer.is_open() {
+                    if window_id == Some(NATIVE_DRAWER_ID) {
+                        let spans = self.all_live_spans();
+                        self.drawer.handle_click(x, y, &spans);
+                        self.frame_changed();
+                        return Ok(json!({ "x": x, "y": y, "drawer": self.drawer.tab.map(|t| t.as_str()) }));
+                    }
+                    let dr = self.drawer_rect();
+                    if window_id.is_none() && dr.contains(x, y) {
+                        let spans = self.all_live_spans();
+                        self.drawer.handle_click(x - f64::from(dr.x), y - f64::from(dr.y), &spans);
+                        self.frame_changed();
+                        return Ok(json!({ "x": x, "y": y, "drawer": self.drawer.tab.map(|t| t.as_str()) }));
+                    }
+                }
+                // 4. Multi-row headers & empty-row quick-action targets (unified Zoomable Rows)
+                if window_id.is_none() && self.has_workspace_chrome() {
+                    let bands = self.visible_row_bands();
+                    let multi_row = bands.len() > 1;
+                    for band in &bands {
+                        if let Some(hdr) = band.header {
+                            if hdr.contains(x, y) {
+                                if band.focus_btn.is_some_and(|r| r.contains(x, y)) {
+                                    self.visible_rows = 1;
+                                    self.switch_workspace(band.workspace_id);
+                                    return Ok(json!({ "focusedRow": band.workspace_id, "visibleRows": 1 }));
+                                }
+                                if band.term_btn.is_some_and(|r| r.contains(x, y)) {
+                                    self.active_workspace = band.workspace_id;
+                                    let pid = self.spawn_terminal_in(band.workspace_id, None)?;
+                                    self.frame_changed();
+                                    return Ok(json!({ "action": "spawn-terminal", "pid": pid, "workspace": band.workspace_id }));
+                                }
+                                self.active_workspace = band.workspace_id;
+                                self.relayout();
+                                return Ok(json!({ "activeRow": band.workspace_id }));
+                            }
+                        }
+                        if band.content.contains(x, y) && band.window_count == 0 {
+                            if !multi_row {
+                                let btns = crate::rows::empty_state_buttons(band.content);
+                                if btns.launcher.contains(x, y) {
+                                    self.palette.open(self.focused.is_some());
+                                    self.frame_changed();
+                                    return Ok(json!({ "palette": true }));
+                                }
+                                if btns.terminal.contains(x, y) {
+                                    return self.execute_palette_action(crate::palette::PaletteAction::SpawnTerminal);
+                                }
+                            } else {
+                                self.active_workspace = band.workspace_id;
+                                self.relayout();
+                                return Ok(json!({ "activeRow": band.workspace_id }));
+                            }
+                        }
+                    }
+                }
+                let (wx, wy) = self.resolve_point(window_id, x, y)?;
+                self.last_click = Some(Click {
+                    x: wx,
+                    y: wy,
+                    actor: self.last_actor.unwrap_or(Actor::Agent),
+                    seq: self.last_click.map_or(1, |click| click.seq + 1),
+                });
+                self.hold_modifiers(&modifiers, true)?;
+                self.click(wx, wy, button, count);
+                self.hold_modifiers(&modifiers, false)?;
+                if let Some(wid) = self.focused {
+                    if let Some(ws) = self
+                        .windows
+                        .iter()
+                        .find(|w| w.id == wid && !w.meta.docked)
+                        .map(|w| w.workspace)
+                    {
+                        if self.active_workspace != ws {
+                            self.active_workspace = ws;
+                            self.frame_changed();
+                        }
+                    }
+                    self.pending_input.insert(wid, (now_ms(), Instant::now(), "click"));
+                }
+                return Ok(json!({ "x": wx, "y": wy, "focusedWindowId": self.focused }));
+            }
+            Operation::Move { x, y, window_id } => {
+                let (wx, wy) = self.resolve_point(window_id, x, y)?;
+                self.move_pointer(wx, wy);
+                return Ok(json!({ "x": wx, "y": wy }));
+            }
+            Operation::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                window_id,
+                steps,
+                button,
+                modifiers,
+            } => {
+                if !(1..=1024).contains(&steps) {
+                    return Err("drag steps must be between 1 and 1024".into());
+                }
+                let from = self.resolve_point(window_id, x1, y1)?;
+                let to = self.resolve_point(window_id, x2, y2)?;
+                self.hold_modifiers(&modifiers, true)?;
+                self.drag(from, to, steps, button);
+                self.hold_modifiers(&modifiers, false)?;
+            }
+            Operation::Scroll {
+                x,
+                y,
+                window_id,
+                dx,
+                dy,
+            } => {
+                if self.drawer.is_open()
+                    && (window_id == Some(NATIVE_DRAWER_ID)
+                        || (window_id.is_none() && self.drawer_rect().contains(x, y)))
+                {
+                    self.drawer.handle_scroll(dy);
+                    self.frame_changed();
+                    return Ok(json!({ "drawerScroll": dy }));
+                }
+                if window_id.is_none() && self.has_workspace_chrome() && dx.abs() > dy.abs() && dx.abs() >= 1.0 {
+                    if let Some(band) = self
+                        .visible_row_bands()
+                        .into_iter()
+                        .find(|b| b.outer.contains(x, y))
+                    {
+                        let entry = self.row_scroll_x.entry(band.workspace_id).or_insert(0);
+                        *entry = (*entry + (dx * 3.0).round() as i32).max(0);
+                        self.relayout();
+                        return Ok(json!({ "row": band.workspace_id, "scrollX": self.row_scroll_x.get(&band.workspace_id).copied().unwrap_or(0) }));
+                    }
+                }
+                let (wx, wy) = self.resolve_point(window_id, x, y)?;
+                self.scroll(wx, wy, dx, dy);
+            }
+            Operation::Type { text } => {
+                if self.palette.open {
+                    self.palette.push_text(&text);
+                    self.frame_changed();
+                    return Ok(json!({ "paletteQuery": self.palette.query }));
+                }
+                let chars = self.type_text(&text)?;
+                if let Some(wid) = self.focused {
+                    self.pending_input.insert(wid, (now_ms(), Instant::now(), "type"));
+                }
+                return Ok(json!({ "chars": chars }));
+            }
+            Operation::Key { key } => {
+                if let Some(res) = self.try_wm_key_combo(&key)? {
+                    return Ok(res);
+                }
+                self.key(&key)?;
+                if let Some(wid) = self.focused {
+                    self.pending_input.insert(wid, (now_ms(), Instant::now(), "key"));
+                }
+            }
+            Operation::RawKey { code, pressed } => {
+                if let Some(res) = self.try_wm_raw_key(code, pressed)? {
+                    return Ok(res);
+                }
+                self.raw_key(code, pressed);
+                if pressed {
+                    if let Some(wid) = self.focused {
+                        self.pending_input.insert(wid, (now_ms(), Instant::now(), "key"));
+                    }
+                }
+            }
+            Operation::Focus { window_id } => {
+                self.window(window_id)?;
+                self.focus_mapped(window_id);
+            }
+            Operation::Resize {
+                window_id,
+                width,
+                height,
+            } => self.resize(window_id, width, height)?,
+            Operation::SetWindowMeta {
+                window_id,
+                label,
+                agent_id,
+                status,
+            } => {
+                self.window(window_id)?;
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == window_id) {
+                    if let Some(l) = label {
+                        win.meta.label = (!l.is_empty()).then_some(l);
+                    }
+                    if let Some(a) = agent_id {
+                        win.meta.agent_id = (!a.is_empty()).then_some(a);
+                    }
+                    if let Some(s) = status {
+                        win.meta.status = (!s.is_empty()).then_some(s);
+                    }
+                }
+                self.frame_changed();
+                return Ok(json!({ "windows": self.windows() }));
+            }
+            Operation::Close { window_id } => {
+                if window_id == NATIVE_DRAWER_ID {
+                    self.drawer.close();
+                    self.frame_changed();
+                } else {
+                    self.window(window_id)?.surface.send_close();
+                }
+            }
+            Operation::ClipboardSet { text } => set_data_device_selection(
+                &self.display,
+                &self.seat,
+                CLIPBOARD_MIMES[..4]
+                    .iter()
+                    .map(|mime| (*mime).into())
+                    .collect(),
+                Arc::from(text),
+            ),
+            Operation::WaitSettle { .. } | Operation::ClipboardGet | Operation::Shutdown => {
+                unreachable!()
+            }
+        }
+        Ok(json!({}))
+    }
+
+    pub(crate) fn shutdown_delivered(&mut self) {
+        self.shutdown_delivered = true;
+    }
+
+    pub(crate) fn should_exit(&self) -> bool {
+        if let Some(start) = self.shutdown_started {
+            return self.shutdown_delivered || start.elapsed() >= Duration::from_secs(1);
+        }
+        self.exit_on_last_window
+            && self.ever_mapped
+            && !self.windows.iter().any(|win| self.mapped(&win.surface))
+    }
+
+    pub(crate) fn next_tick(&self) -> Duration {
+        let now = Instant::now();
+        let mut due = if self.viewer_dirty && self.viewer.is_some() {
+            VIEW_INTERVAL.saturating_sub(now.duration_since(self.viewer_updated))
+        } else {
+            Duration::MAX
+        };
+        for waiter in &self.waiters {
+            due = due.min(
+                waiter
+                    .timeout
+                    .saturating_sub(now.duration_since(waiter.started)),
+            );
+            if !waiter.require_change || self.frame_seq > waiter.after_seq {
+                due = due.min(
+                    waiter
+                        .quiet
+                        .saturating_sub(now.duration_since(self.last_commit)),
+                );
+            }
+        }
+        due
+    }
+
+    pub(crate) fn tick(&mut self) {
+        let now = Instant::now();
+        let quiet_for = now.duration_since(self.last_commit);
+        for waiter in std::mem::take(&mut self.waiters) {
+            let changed = self.frame_seq > waiter.after_seq;
+            let settled = quiet_for >= waiter.quiet && (changed || !waiter.require_change);
+            let elapsed = now.duration_since(waiter.started);
+            if settled || elapsed >= waiter.timeout || self.should_exit() {
+                let _ = waiter.response.send(Reply::Value(rpc::success(
+                    waiter.id,
+                    json!({
+                        "frameSeq": self.frame_seq, "changed": changed, "settled": settled,
+                        "elapsedMs": elapsed.as_millis() as u64, "windows": self.windows(),
+                    }),
+                )));
+            } else {
+                self.waiters.push(waiter);
+            }
+        }
+        if self.viewer_dirty && now.duration_since(self.viewer_updated) >= VIEW_INTERVAL {
+            if let Err(error) = self.refresh_viewer() {
+                eprintln!("agent-wm: viewer frame: {error}");
+                self.viewer_updated = Instant::now();
+            }
+        }
+        self.children.retain_mut(|(group, child)| {
+            !matches!(child.try_wait(), Ok(Some(_))) || signal_group(*group, 0)
+        });
+        self.drain_proc_spans();
+        self.refresh_popup_focus();
+    }
+}
+
+fn op_span_name(op: &Operation) -> Option<(&'static str, &'static str)> {
+    match op {
+        Operation::Spawn { .. } => Some(("wm:spawn", "spawn")),
+        Operation::Click { .. } => Some(("wm:click", "click")),
+        Operation::Drag { .. } => Some(("wm:drag", "drag")),
+        Operation::Scroll { .. } => Some(("wm:scroll", "scroll")),
+        Operation::Type { .. } => Some(("wm:type", "type")),
+        Operation::Key { .. } => Some(("wm:key", "key")),
+        Operation::RawKey { .. } => None,
+        Operation::Capture { .. } => Some(("wm:capture", "capture")),
+        Operation::Layout { .. } => Some(("wm:layout", "layout")),
+        Operation::Focus { .. } => Some(("wm:focus", "focus")),
+        Operation::Resize { .. } => Some(("wm:resize", "resize")),
+        Operation::Close { .. } => Some(("wm:close", "close")),
+        _ => None,
+    }
+}

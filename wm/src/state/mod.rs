@@ -1,0 +1,621 @@
+mod actions;
+mod scene;
+mod toolbar;
+mod wayland;
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::Serialize;
+use serde_json::Value;
+use smithay::{
+    desktop::{PopupGrab, PopupManager},
+    input::{
+        keyboard::{KeyboardHandle, XkbConfig},
+        pointer::PointerHandle,
+        Seat, SeatState,
+    },
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::{
+            backend::{ClientData, ObjectId},
+            protocol::wl_surface::WlSurface,
+            DisplayHandle, Resource,
+        },
+    },
+    utils::{Logical, Point, Size, Transform},
+    wayland::{
+        compositor::{with_states, CompositorClientState, CompositorState},
+        output::OutputManagerState,
+        selection::data_device::DataDeviceState,
+        shell::xdg::{
+            decoration::XdgDecorationState, ToplevelSurface, XdgShellState, XdgToplevelSurfaceData,
+        },
+        shm::ShmState,
+    },
+};
+
+use harness_core::{
+    spans::{append_span, AppSpan},
+};
+
+use crate::{
+    drawer::{NativeDrawer, NATIVE_DRAWER_ID},
+    layout::{LayoutMode, Rect, WindowMeta},
+    palette::CommandPalette,
+    proctrace::ProcTracer,
+    render::Pixels,
+    rpc::{Actor, ReplySender},
+    stream::SurfaceTexture,
+    text::TextCache,
+    viewer::{Click, Cursor, Viewer},
+};
+
+pub(super) const VIEW_INTERVAL: Duration = Duration::from_millis(16);
+pub(super) const UTF8_MIME: &str = "text/plain;charset=utf-8";
+pub(super) const CLIPBOARD_MIMES: [&str; 5] = [
+    UTF8_MIME,
+    "text/plain;charset=UTF-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+];
+
+#[derive(Default)]
+pub(crate) struct ClientState {
+    pub(super) compositor: CompositorClientState,
+}
+
+impl ClientData for ClientState {}
+
+pub(super) struct Window {
+    pub(super) id: u64,
+    pub(super) surface: ToplevelSurface,
+    pub(super) rect: Rect,
+    pub(super) surface_rev: u64,
+    pub(super) meta: WindowMeta,
+    pub(super) pid: Option<u32>,
+    pub(super) workspace: u32,
+    /// Horizontal width fraction inside its row (`0.0` = auto: 100% if alone, 50% if 2+;
+    /// or explicit user preset `0.333 / 0.5 / 0.667 / 1.0`).
+    pub(super) width_fraction: f32,
+}
+
+pub(super) struct PendingSpawn {
+    pub(super) pid: u32,
+    pub(super) meta: WindowMeta,
+    pub(super) workspace: u32,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowInfo {
+    pub(crate) id: u64,
+    pub(crate) title: Option<String>,
+    pub(crate) app_id: Option<String>,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) focused: bool,
+    pub(crate) surface_rev: u64,
+    pub(crate) workspace: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) status: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) docked: bool,
+    /// Transient dialog (xdg parent set): floats centered over its parent instead of tiling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) floating: bool,
+}
+
+pub(super) struct SurfacePixels {
+    pub(super) pixels: Pixels,
+    pub(super) scale: i32,
+    pub(super) transform: Transform,
+    pub(super) offset: Point<i32, Logical>,
+}
+
+impl SurfacePixels {
+    pub(super) fn size(&self) -> Size<i32, Logical> {
+        self.pixels.logical_size(self.scale, self.transform)
+    }
+}
+
+pub(super) struct Layer {
+    pub(super) surface: WlSurface,
+    pub(super) origin: Point<i32, Logical>,
+}
+
+pub(crate) struct Hit {
+    pub(crate) window_id: u64,
+    pub(crate) surface: WlSurface,
+    pub(crate) origin: Point<i32, Logical>,
+}
+
+pub(super) struct Settle {
+    pub(super) id: Value,
+    pub(super) response: ReplySender,
+    pub(super) after_seq: u64,
+    pub(super) require_change: bool,
+    pub(super) started: Instant,
+    pub(super) quiet: Duration,
+    pub(super) timeout: Duration,
+}
+
+pub(crate) struct State {
+    pub(super) display: DisplayHandle,
+    pub(super) compositor: CompositorState,
+    pub(super) shm: ShmState,
+    pub(super) shell: XdgShellState,
+    pub(super) seat_state: SeatState<Self>,
+    pub(super) seat: Seat<Self>,
+    pub(super) data_device: DataDeviceState,
+    pub(super) output: Output,
+    pub(crate) keyboard: KeyboardHandle<Self>,
+    pub(crate) pointer: PointerHandle<Self>,
+    pub(super) size: (u32, u32),
+    pub(super) layout: LayoutMode,
+    pub(super) wayland_display: String,
+    pub(super) runtime_dir: PathBuf,
+    pub(super) windows: Vec<Window>,
+    pub(super) next_window_id: u64,
+    pub(super) pending_spawns: Vec<PendingSpawn>,
+    pub(super) surface_cache: HashMap<u64, SurfaceTexture>,
+    pub(super) popups: PopupManager,
+    pub(super) popup_grab: Option<PopupGrab<Self>>,
+    pub(super) popup_order: HashMap<ObjectId, u64>,
+    pub(super) next_popup_id: u64,
+    pub(super) pixels: HashMap<ObjectId, SurfacePixels>,
+    pub(super) focused: Option<u64>,
+    pub(super) start: Instant,
+    pub(super) last_commit: Instant,
+    pub(super) frame_seq: u64,
+    pub(super) waiters: Vec<Settle>,
+    pub(super) viewer: Option<Viewer>,
+    pub(super) cursor: Option<Cursor>,
+    pub(super) last_actor: Option<Actor>,
+    pub(super) last_click: Option<Click>,
+    pub(super) viewer_dirty: bool,
+    pub(super) viewer_updated: Instant,
+    pub(super) children: Vec<(i32, Child)>,
+    pub(super) ever_mapped: bool,
+    pub(super) view_port: u16,
+    pub(super) shell_hook_path: PathBuf,
+    pub(super) workspace_chrome: bool,
+    pub(super) exit_on_last_window: bool,
+    pub(super) dashboard_url: Option<String>,
+    pub(super) active_workspace: u32,
+    pub(super) workspace_names: BTreeMap<u32, String>,
+    pub(super) visible_rows: u32,
+    pub(super) row_scroll_x: BTreeMap<u32, i32>,
+    /// Most-recently-focused window ids (last = most recent); closing a window or dialog
+    /// returns focus to where the person was, not to whatever was created last.
+    pub(super) focus_history: Vec<u64>,
+    pub(super) fullscreen_window: Option<u64>,
+    pub(super) palette: CommandPalette,
+    pub(super) ui_text: TextCache,
+    pub(super) mod_super: bool,
+    pub(super) mod_alt: bool,
+    pub(super) mod_shift: bool,
+    pub(super) mod_ctrl: bool,
+    pub(super) drawer: NativeDrawer,
+    pub(super) live_spans: Vec<AppSpan>,
+    pub(super) span_seq: u64,
+    pub(super) proc_tracer: ProcTracer,
+    pub(super) pending_input: HashMap<u64, (u64, Instant, &'static str)>,
+    pub(super) shutdown_started: Option<Instant>,
+    pub(super) shutdown_delivered: bool,
+}
+
+impl State {
+    pub(crate) fn new(
+        display: DisplayHandle,
+        size: (u32, u32),
+        layout: LayoutMode,
+        wayland_display: String,
+        runtime_dir: PathBuf,
+        viewer: Option<Viewer>,
+        view_port: u16,
+        workspace_chrome: bool,
+        exit_on_last_window: bool,
+    ) -> crate::Result<Self> {
+        let compositor = CompositorState::new::<Self>(&display);
+        let shm = ShmState::new::<Self>(&display, []);
+        let shell = XdgShellState::new_with_capabilities::<Self>(
+            &display,
+            [
+                xdg_toplevel::WmCapabilities::Maximize,
+                xdg_toplevel::WmCapabilities::Fullscreen,
+            ],
+        );
+        XdgDecorationState::new::<Self>(&display);
+        let data_device = DataDeviceState::new::<Self>(&display);
+        OutputManagerState::new_with_xdg_output::<Self>(&display);
+        let output = Output::new(
+            "AGENT-1".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Agent WM".into(),
+                model: "Virtual output".into(),
+            },
+        );
+        let mode = Mode {
+            size: (size.0 as i32, size.1 as i32).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        output.create_global::<Self>(&display);
+
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&display, "seat0");
+        let keyboard = seat.add_keyboard(
+            XkbConfig {
+                rules: "evdev",
+                layout: "us",
+                ..XkbConfig::default()
+            },
+            400,
+            25,
+        )?;
+        let pointer = seat.add_pointer();
+        let now = Instant::now();
+        let shell_hook_path = write_shell_hook_rc(&runtime_dir);
+        Ok(Self {
+            display,
+            compositor,
+            shm,
+            shell,
+            seat_state,
+            seat,
+            data_device,
+            output,
+            keyboard,
+            pointer,
+            size,
+            layout,
+            wayland_display,
+            runtime_dir,
+            windows: Vec::new(),
+            next_window_id: 1,
+            pending_spawns: Vec::new(),
+            surface_cache: HashMap::new(),
+            popups: PopupManager::default(),
+            popup_grab: None,
+            popup_order: HashMap::new(),
+            next_popup_id: 1,
+            pixels: HashMap::new(),
+            focused: None,
+            start: now,
+            last_commit: now,
+            frame_seq: 0,
+            waiters: Vec::new(),
+            viewer,
+            cursor: None,
+            last_actor: None,
+            last_click: None,
+            viewer_dirty: true,
+            viewer_updated: now,
+            children: Vec::new(),
+            ever_mapped: false,
+            view_port,
+            shell_hook_path,
+            workspace_chrome,
+            exit_on_last_window,
+            dashboard_url: None,
+            active_workspace: 1,
+            workspace_names: BTreeMap::new(),
+            visible_rows: 1,
+            row_scroll_x: BTreeMap::new(),
+            focus_history: Vec::new(),
+            fullscreen_window: None,
+            palette: CommandPalette::default(),
+            ui_text: TextCache::default(),
+            mod_super: false,
+            mod_alt: false,
+            mod_shift: false,
+            mod_ctrl: false,
+            drawer: NativeDrawer::default(),
+            live_spans: Vec::new(),
+            span_seq: 1,
+            proc_tracer: ProcTracer::start(),
+            pending_input: HashMap::new(),
+            shutdown_started: None,
+            shutdown_delivered: false,
+        })
+    }
+
+    pub(super) fn record_wm_span(
+        &mut self,
+        category: &str,
+        name: &str,
+        detail: String,
+        start_ms: u64,
+        dur_ms: u64,
+        ok: bool,
+    ) {
+        self.span_seq = self.span_seq.saturating_add(1);
+        let span = AppSpan {
+            id: format!("wm-{}-{}", std::process::id(), self.span_seq),
+            parent_id: None,
+            source: "agent-wm".into(),
+            kind: "wm".into(),
+            category: category.into(),
+            name: name.into(),
+            detail: detail.chars().take(200).collect(),
+            start_ms,
+            end_ms: start_ms.saturating_add(dur_ms),
+            dur_ms,
+            ok,
+            pid: Some(std::process::id()),
+            tokens: None,
+        };
+        append_span(&span);
+        self.live_spans.push(span);
+        if self.live_spans.len() > 400 {
+            let drop_n = self.live_spans.len() - 400;
+            self.live_spans.drain(0..drop_n);
+        }
+    }
+
+    pub(super) fn drain_proc_spans(&mut self) {
+        // Keep root window PID -> label mapping fresh for process-tree attribution
+        let mut roots = HashMap::new();
+        for w in &self.windows {
+            if let Some(pid) = w.pid {
+                let lbl = w
+                    .meta
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| format!("win-{}", w.id));
+                roots.insert(pid, lbl);
+            }
+        }
+        self.proc_tracer.sync_window_roots(roots);
+
+        let mut received = false;
+        while let Ok(span) = self.proc_tracer.rx.try_recv() {
+            append_span(&span);
+            self.live_spans.push(span);
+            received = true;
+        }
+        if self.live_spans.len() > 600 {
+            let drop_n = self.live_spans.len() - 600;
+            self.live_spans.drain(0..drop_n);
+        }
+        if received && self.drawer.is_open() {
+            let all = self.all_live_spans();
+            self.drawer.refresh_data(&all);
+            self.frame_changed();
+        }
+    }
+
+    pub(super) fn all_live_spans(&self) -> Vec<AppSpan> {
+        let mut all = self.live_spans.clone();
+        all.extend(self.proc_tracer.active_spans());
+        all
+    }
+
+    pub(crate) fn spawn(
+        &mut self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        env: Option<&BTreeMap<String, String>>,
+    ) -> io::Result<u32> {
+        let (program, args) = argv
+            .split_first()
+            .filter(|(program, _)| !program.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "cmd must include an executable")
+            })?;
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(io::stderr()))
+            .stderr(Stdio::inherit())
+            .process_group(0);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        if let Some(env) = env {
+            command.envs(env);
+        }
+        // A pre-opened Wayland connection or X11 display would bypass our isolated socket.
+        command
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .env("WAYLAND_DISPLAY", &self.wayland_display)
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir);
+        // Auto-wire standard OpenTelemetry OTLP/HTTP endpoint into every workspace child
+        // so any OTel-instrumented app/server/test runner streams spans straight to the WM flamechart.
+        if self.view_port > 0 {
+            let endpoint = format!("http://127.0.0.1:{}/v1/traces", self.view_port);
+            command
+                .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &endpoint)
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://127.0.0.1:{}", self.view_port))
+                .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json");
+        }
+        if std::env::var("LANG").map_or(true, |v| v.is_empty() || v == "C" || v == "POSIX") {
+            command.env("LANG", "C.UTF-8");
+        }
+        let child = command.spawn()?;
+        let pid = child.id();
+        self.children.push((pid as i32, child));
+        Ok(pid)
+    }
+
+    pub(crate) fn time(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    pub(crate) fn flush_input(&mut self) {
+        let _ = self.display.flush_clients();
+    }
+
+    /// For a transient dialog window, the id of the window it belongs to (its xdg parent).
+    pub(super) fn dialog_parent(&self, id: u64) -> Option<u64> {
+        let parent = self.windows.iter().find(|w| w.id == id)?.surface.parent()?;
+        self.windows.iter().find(|w| w.surface.wl_surface() == &parent).map(|w| w.id)
+    }
+
+    pub(super) fn mapped(&self, surface: &ToplevelSurface) -> bool {
+        surface.alive() && self.pixels.contains_key(&surface.wl_surface().id())
+    }
+
+    pub(super) fn window(&self, id: u64) -> Result<&Window, String> {
+        self.windows
+            .iter()
+            .find(|window| window.id == id && self.mapped(&window.surface))
+            .ok_or_else(|| format!("window {id} is not mapped"))
+    }
+
+    pub(super) fn windows(&self) -> Vec<WindowInfo> {
+        let mut out: Vec<WindowInfo> = self
+            .windows
+            .iter()
+            .filter(|window| self.mapped(&window.surface))
+            .map(|window| {
+                let surface = window.surface.wl_surface();
+                let (title, app_id) = with_states(surface, |states| {
+                    let attributes = states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .unwrap()
+                        .lock()
+                        .unwrap();
+                    (attributes.title.clone(), attributes.app_id.clone())
+                });
+                let Rect { x, y, width, height } = window.rect;
+                WindowInfo {
+                    id: window.id,
+                    title,
+                    app_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    focused: self.focused == Some(window.id),
+                    surface_rev: window.surface_rev,
+                    workspace: window.workspace,
+                    label: window.meta.label.clone(),
+                    agent_id: window.meta.agent_id.clone(),
+                    status: window.meta.status.clone(),
+                    docked: window.meta.docked,
+                    floating: window.surface.parent().is_some(),
+                }
+            })
+            .collect();
+        if let Some(tab) = self.drawer.tab {
+            let dr = self.drawer_rect();
+            out.push(WindowInfo {
+                id: NATIVE_DRAWER_ID,
+                title: Some(tab.title().into()),
+                app_id: Some("agent-wm-drawer".into()),
+                x: dr.x,
+                y: dr.y,
+                width: dr.width,
+                height: dr.height,
+                focused: false,
+                surface_rev: self.drawer.rev,
+                workspace: self.active_workspace,
+                label: Some(tab.title().into()),
+                agent_id: None,
+                status: Some("running".into()),
+                docked: true,
+                floating: false,
+            });
+        }
+        out
+    }
+}
+
+pub(super) fn add_points(a: Point<i32, Logical>, b: Point<i32, Logical>) -> Point<i32, Logical> {
+    (a.x.saturating_add(b.x), a.y.saturating_add(b.y)).into()
+}
+
+fn write_shell_hook_rc(runtime_dir: &Path) -> PathBuf {
+    let path = runtime_dir.join("harness-shell-hook.sh");
+    let script = r#"[ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc"
+__AH_CMD=""
+__AH_START_MS=0
+__ah_preexec() {
+  case "$BASH_COMMAND" in
+    __ah_precmd*|__ah_preexec*) return ;;
+  esac
+  if [ -z "$__AH_CMD" ]; then
+    __AH_CMD="$BASH_COMMAND"
+    __AH_START_MS=$(date +%s%3N 2>/dev/null || echo 0)
+  fi
+}
+__ah_precmd() {
+  local rc=$?
+  if [ -n "$__AH_CMD" ] && [ "${__AH_START_MS:-0}" -gt 0 ]; then
+    local end_ms
+    end_ms=$(date +%s%3N 2>/dev/null || echo 0)
+    local dur=$(( end_ms - __AH_START_MS ))
+    [ "$dur" -lt 0 ] && dur=0
+    local ok="true"
+    [ "$rc" -ne 0 ] && ok="false"
+    local bin="${__AH_CMD%% *}"
+    bin="${bin##*/}"
+    [ -z "$bin" ] && bin="cmd"
+    if command -v harness-hook >/dev/null 2>&1; then
+      ( harness-hook emit-span "win:Terminal" "proc" "cmd:${bin}" "$bin" "$dur" --ok "$ok" --detail "${__AH_CMD} (exit ${rc})" >/dev/null 2>&1 & )
+    fi
+  fi
+  __AH_CMD=""
+  __AH_START_MS=0
+}
+PROMPT_COMMAND="__ah_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+trap '__ah_preexec' DEBUG
+"#;
+    let _ = std::fs::write(&path, script);
+    path
+}
+
+pub(super) fn signal_group(group: i32, signal: i32) -> bool {
+    // Every group was created by Command::process_group and has a positive ID.
+    (unsafe { libc::kill(-group, signal) }) == 0
+        || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        for (group, _) in &self.children {
+            signal_group(*group, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.children.is_empty() && Instant::now() < deadline {
+            self.children.retain_mut(|(group, child)| {
+                !matches!(child.try_wait(), Ok(Some(_))) || signal_group(*group, 0)
+            });
+            if !self.children.is_empty() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        for (group, child) in &mut self.children {
+            signal_group(*group, libc::SIGKILL);
+            let _ = child.wait();
+        }
+    }
+}

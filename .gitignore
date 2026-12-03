@@ -1,0 +1,18 @@
+# secrets / machine-managed
+auth.json
+models.json
+models.json.bak*
+models-store.json
+# runtime data (large, per-run)
+sessions/
+target/
+node_modules/
+evals/incumbent/
+evals/.venv/
+evals/kits/
+evals/greenfield/results/
+evals/greenfield/comparisons/
+evals/greenfield/workbenches/
+sandbox/.agy-auth/
+sandbox/.colab-auth/
+__pycache__/

@@ -1,0 +1,1383 @@
+//! Native Rust `agent-wm` workspace lifecycle, action client, Docker/native launcher,
+//! and macOS viewer builder (`macos/*.swift`, compiled on first use).
+
+use std::{
+    env, fs,
+    io::Write,
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::{
+    harness_home, home_dir,
+    http_client::{http_get_bytes, http_get_json, http_post_json},
+    now_ms,
+};
+
+const MACOS_VIEWER_SOURCES: [&str; 3] = ["KeyMap.swift", "Protocol.swift", "App.swift"];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WmSessionRecord {
+    pub name: String,
+    pub backend: String,
+    pub port: u16,
+    pub url: String,
+    pub size: String,
+    pub layout: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WmTarget {
+    pub url: Option<String>,
+    pub cmd: Option<String>,
+    pub terminal: bool,
+    pub label: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StartWmOptions {
+    pub name: Option<String>,
+    pub port: Option<u16>,
+    pub size: Option<String>,
+    pub layout: Option<String>,
+    pub open_viewer: bool,
+    pub isolated: bool,
+    /// Blind-trial WM: mount only the workspace folder — no agent session history, credentials,
+    /// harness data or API keys from the host (implies `isolated`).
+    pub no_host_data: bool,
+    pub docker_image: Option<String>,
+    pub project_dir: Option<String>,
+    pub target: WmTarget,
+}
+
+pub fn split_command_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+pub fn rewrite_url_for_docker(url: &str) -> String {
+    let lower = url.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("http://") {
+        7
+    } else if lower.starts_with("https://") {
+        8
+    } else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_len..];
+    for loopback in ["localhost", "127.0.0.1"] {
+        if rest.len() >= loopback.len() && rest[..loopback.len()].eq_ignore_ascii_case(loopback) {
+            let after = rest.as_bytes().get(loopback.len()).copied();
+            if matches!(after, None | Some(b':') | Some(b'/') | Some(b'?') | Some(b'#')) {
+                return format!(
+                    "{}host.docker.internal{}",
+                    &url[..scheme_len],
+                    &rest[loopback.len()..]
+                );
+            }
+        }
+    }
+    url.to_string()
+}
+
+pub fn valid_viewport(vp: &str) -> bool {
+    let Some((w, h)) = vp.split_once('x') else {
+        return false;
+    };
+    w.parse::<u32>().is_ok_and(|n| n > 0) && h.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
+pub fn build_surface_launch_cmd(
+    url: Option<&str>,
+    file: Option<&str>,
+    cmd: Option<&str>,
+    wm_url: Option<&str>,
+    viewport: &str,
+    terminal: bool,
+) -> Result<Vec<String>, String> {
+    if !valid_viewport(viewport) {
+        return Err("--viewport requires a positive WxH".into());
+    }
+    let chosen = [url.is_some(), file.is_some(), cmd.is_some(), wm_url.is_some()]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+    if chosen > 1 {
+        return Err("Choose only one of --url, --file, --cmd, or --wm".into());
+    }
+    if let Some(w) = wm_url {
+        let lower = w.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err("--wm requires a valid HTTP(S) URL (e.g. http://127.0.0.1:8088)".into());
+        }
+        if terminal {
+            return Err("--terminal requires --cmd".into());
+        }
+        return Ok(Vec::new());
+    }
+    if let Some(f) = file {
+        if terminal {
+            return Err("--terminal requires --cmd".into());
+        }
+        if !Path::new(f).is_file() {
+            return Err(format!("Surface file not found: {f}"));
+        }
+        return Ok(vec![
+            "chromium".into(),
+            "--ozone-platform=wayland".into(),
+            "--disable-gpu".into(),
+            "--no-sandbox".into(),
+            "--test-type".into(),
+            "--disable-dev-shm-usage".into(),
+            "--no-first-run".into(),
+            "--no-default-browser-check".into(),
+            format!("--window-size={}", viewport.replace('x', ",")),
+            "http://127.0.0.1/".into(),
+        ]);
+    }
+    if let Some(u) = url {
+        let lower = u.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err("Choose one HTTP(S) --url, --file, or --cmd".into());
+        }
+        if terminal {
+            return Err("--terminal requires --cmd".into());
+        }
+        return Ok(vec![
+            "chromium".into(),
+            "--ozone-platform=wayland".into(),
+            "--disable-gpu".into(),
+            "--no-sandbox".into(),
+            "--test-type".into(),
+            "--disable-dev-shm-usage".into(),
+            "--no-first-run".into(),
+            "--no-default-browser-check".into(),
+            format!("--window-size={}", viewport.replace('x', ",")),
+            u.to_string(),
+        ]);
+    }
+    let args = split_command_args(cmd.unwrap_or(""));
+    if args.is_empty() {
+        return Err(
+            "surface mode requires --url http(s)://..., --file <path>, --cmd \"<command>\", or --wm http://127.0.0.1:<port>"
+                .into(),
+        );
+    }
+    if terminal {
+        let mut v = vec!["foot".into(), "--".into()];
+        v.extend(args);
+        Ok(v)
+    } else {
+        Ok(args)
+    }
+}
+
+pub fn wm_base_url(port: u16) -> Result<String, String> {
+    if port == 0 {
+        return Err("Expected a port from 1 to 65535".into());
+    }
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+pub fn wm_request(port: u16, mut payload: Value, timeout_ms: u64) -> Result<Value, String> {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.entry("actor".to_string())
+            .or_insert_with(|| Value::String("agent".into()));
+    }
+    let url = format!("{}/act", wm_base_url(port)?);
+    let body = http_post_json(&url, &payload, timeout_ms)?;
+    if body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("act");
+        let err = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("invalid action reply");
+        return Err(format!("agent-wm {op}: {err}"));
+    }
+    Ok(body)
+}
+
+pub fn wm_fetch_state(port: u16, timeout_ms: u64) -> Result<Value, String> {
+    let url = format!("{}/state.json", wm_base_url(port)?);
+    let state = http_get_json(&url, timeout_ms)?;
+    if !state.get("windows").is_some_and(|w| w.is_array())
+        || !state.get("frameSeq").is_some_and(|f| f.is_u64())
+    {
+        return Err("Invalid agent-wm state".into());
+    }
+    Ok(state)
+}
+
+pub fn wm_fetch_png(port: u16, timeout_ms: u64) -> Result<Vec<u8>, String> {
+    let url = format!("{}/frame.png", wm_base_url(port)?);
+    http_get_bytes(&url, timeout_ms)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn record_path(name: &str) -> Result<PathBuf, String> {
+    if !valid_name(name) {
+        return Err("Invalid workspace name (use letters, digits, dot, underscore or hyphen)".into());
+    }
+    Ok(harness_home().join("wm").join(format!("{name}.json")))
+}
+
+fn load_record(name: &str) -> Result<Option<WmSessionRecord>, String> {
+    let path = record_path(name)?;
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("Invalid session record {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Failed reading {}: {e}", path.display())),
+    }
+}
+
+fn required_record(name: &str) -> Result<WmSessionRecord, String> {
+    load_record(name)?
+        .ok_or_else(|| format!("No workspace named {name}. Start it with agent-harness wm up"))
+}
+
+fn persist_record(file: &Path, rec: &WmSessionRecord) -> Result<(), String> {
+    if let Some(parent) = file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = file.with_extension(format!("json.{}.{}.tmp", std::process::id(), now_ms()));
+    let body = serde_json::to_string_pretty(rec).map_err(|e| e.to_string())? + "\n";
+    fs::write(&tmp, body).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, file).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed renaming {}: {e}", file.display())
+    })
+}
+
+fn pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn with_lifecycle<T>(name: &str, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    let file = record_path(name)?;
+    let dir = file.parent().unwrap_or(Path::new("/tmp"));
+    let _ = fs::create_dir_all(dir);
+    let ticket_name = format!(".lifecycle-{}-{}", std::process::id(), now_ms());
+    let ticket = dir.join(&ticket_name);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ticket)
+        .map_err(|e| format!("Failed acquiring workspace lock: {e}"))?;
+    let result = (|| {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name().to_string_lossy().into_owned();
+                if fname == ticket_name || !fname.starts_with(".lifecycle-") {
+                    continue;
+                }
+                let parts: Vec<&str> = fname.split('-').collect();
+                if let Some(owner_pid) = parts.get(1).and_then(|p| p.parse::<u32>().ok()) {
+                    if pid_alive(owner_pid) {
+                        return Err(format!(
+                            "Workspace startup or shutdown is in progress (PID {owner_pid}). Retry when it finishes"
+                        ));
+                    }
+                    let _ = fs::remove_file(ent.path());
+                }
+            }
+        }
+        f(&file)
+    })();
+    let _ = fs::remove_file(&ticket);
+    result
+}
+
+pub fn get_wm_status(name: &str) -> Result<Value, String> {
+    let session = load_record(name)?;
+    let state = session
+        .as_ref()
+        .and_then(|s| wm_fetch_state(s.port, 3000).ok());
+    Ok(json!({
+        "active": state.is_some(),
+        "session": session,
+        "state": state,
+    }))
+}
+
+fn native_wm_binary() -> Option<String> {
+    if let Ok(b) = env::var("AGENT_WM_BIN") {
+        if !b.is_empty() {
+            return Some(b);
+        }
+    }
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let cand = dir.join("agent-wm");
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn check_port(port: u16) -> Result<(), String> {
+    TcpListener::bind(("127.0.0.1", port))
+        .map(|_| ())
+        .map_err(|e| format!("Port {port} unavailable: {e}"))
+}
+
+fn pick_available_port(preferred: u16) -> Result<u16, String> {
+    if check_port(preferred).is_ok() {
+        return Ok(preferred);
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("Failed picking free port: {e}"))?;
+    listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| e.to_string())
+}
+
+fn runtime_dir_of(rec: &WmSessionRecord) -> Option<PathBuf> {
+    if rec.backend == "native" {
+        if let Some(sock) = &rec.socket_path {
+            if sock.starts_with("/tmp/agent-wm-session-") && sock.ends_with("/wm.sock") {
+                return Path::new(sock).parent().map(Path::to_path_buf);
+            }
+        }
+    }
+    None
+}
+
+fn native_owner(rec: &WmSessionRecord) -> bool {
+    let (Some(pid), Some(sock)) = (rec.pid, rec.socket_path.as_deref()) else {
+        return false;
+    };
+    Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .any(|tok| tok == sock)
+        })
+        .unwrap_or(false)
+}
+
+fn owns_endpoint(rec: &WmSessionRecord) -> bool {
+    if rec.backend == "native" && rec.pid.is_some() && rec.socket_path.is_some() {
+        return native_owner(rec);
+    }
+    if rec.backend == "docker" {
+        if let Some(cname) = &rec.container_name {
+            let expected = format!("127.0.0.1:{}", rec.port);
+            return Command::new("docker")
+                .args(["port", cname, &format!("{}/tcp", rec.port)])
+                .output()
+                .ok()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .any(|tok| tok == expected)
+                })
+                .unwrap_or(false);
+        }
+    }
+    true
+}
+
+fn remove_backend(rec: &WmSessionRecord) -> Result<(), String> {
+    if let Some(cname) = &rec.container_name {
+        let out = Command::new("docker")
+            .args(["rm", "-f", cname])
+            .output()
+            .map_err(|e| format!("docker rm failed: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.contains("No such container") && !err.contains("already in progress") {
+                return Err(format!("docker rm -f {cname}: {err}"));
+            }
+        }
+    } else if let Some(pid) = rec.pid {
+        if native_owner(rec) {
+            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while native_owner(rec) {
+                if Instant::now() >= deadline {
+                    let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    if let Some(dir) = runtime_dir_of(rec) {
+        let _ = fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// The host's IANA timezone (`TZ`, else the `/etc/localtime` link target), so clocks inside the
+/// workspace match the person using it. The image itself carries no timezone (UTC).
+fn host_timezone() -> Option<String> {
+    if let Ok(tz) = env::var("TZ") {
+        let tz = tz.trim_start_matches(':');
+        if !tz.is_empty() {
+            return Some(tz.to_string());
+        }
+    }
+    let link = fs::read_link("/etc/localtime").ok()?;
+    let s = link.to_string_lossy();
+    s.split_once("zoneinfo/").map(|(_, z)| z.to_string()).filter(|z| !z.is_empty())
+}
+
+fn detect_container_home(image: &str) -> String {
+    if let Ok(h) = env::var("AGENT_WM_CONTAINER_HOME") {
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    if let Ok(out) = Command::new("docker")
+        .args([
+            "image",
+            "inspect",
+            "--format",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+            image,
+        ])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(v) = line.strip_prefix("HOME=") {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        return v.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "/tmp/agent-home".into()
+}
+
+fn build_docker_workspace_mounts(image: &str, project_dir: Option<&str>, isolated: bool, no_host_data: bool) -> Vec<String> {
+    let Some(proj) = project_dir else {
+        return Vec::new();
+    };
+    let container_home = detect_container_home(image);
+    let mut out = Vec::new();
+    let abs_proj = fs::canonicalize(proj).unwrap_or_else(|_| PathBuf::from(proj));
+    if abs_proj.exists() {
+        let target_proj = format!("{container_home}/projects/workspace");
+        out.push("-v".into());
+        out.push(format!("{}:{target_proj}", abs_proj.display()));
+        out.push("-w".into());
+        out.push(target_proj);
+    }
+    if no_host_data {
+        return out;
+    }
+    let home = home_dir();
+    let ah_dir = if isolated {
+        let iso = env::temp_dir().join(format!("ah-isolated-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::create_dir_all(&iso);
+        iso
+    } else {
+        let d = harness_home();
+        let _ = fs::create_dir_all(&d);
+        d
+    };
+    let mut auth_mounts: Vec<(PathBuf, String, bool)> = vec![
+        (home.join(".codex/auth.json"), format!("{container_home}/.codex/auth.json"), true),
+        (home.join(".claude.json"), format!("{container_home}/.claude.json"), isolated),
+        (ah_dir, format!("{container_home}/.agent-harness"), false),
+    ];
+    if !isolated {
+        auth_mounts.extend([
+            (home.join(".codex/sessions"), format!("{container_home}/.codex/sessions"), true),
+            (home.join(".claude"), format!("{container_home}/.claude"), false),
+            (home.join(".pi"), format!("{container_home}/.pi"), false),
+            (
+                home.join(".gemini/antigravity-cli"),
+                format!("{container_home}/.gemini/antigravity-cli"),
+                false,
+            ),
+        ]);
+    }
+    for (host_p, cont_p, ro) in auth_mounts {
+        if host_p.exists() {
+            out.push("-v".into());
+            out.push(format!(
+                "{}:{cont_p}{}",
+                host_p.display(),
+                if ro { ":ro" } else { "" }
+            ));
+        }
+    }
+    for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"] {
+        if let Ok(val) = env::var(key) {
+            if !val.is_empty() {
+                out.push("-e".into());
+                out.push(format!("{key}={val}"));
+            }
+        }
+    }
+    out
+}
+
+fn launch_commands(session: &WmSessionRecord, target: &WmTarget) -> Result<Vec<Vec<String>>, String> {
+    let mut cmds = Vec::new();
+    if let Some(cmd) = &target.cmd {
+        cmds.push(build_surface_launch_cmd(
+            None,
+            None,
+            Some(cmd),
+            None,
+            &session.size,
+            target.terminal,
+        )?);
+    } else if target.terminal {
+        cmds.push(vec!["foot".into()]);
+    }
+    if let Some(url) = &target.url {
+        let u = if session.backend == "docker" {
+            rewrite_url_for_docker(url)
+        } else {
+            url.clone()
+        };
+        cmds.push(build_surface_launch_cmd(
+            Some(&u),
+            None,
+            None,
+            None,
+            &session.size,
+            false,
+        )?);
+    }
+    Ok(cmds)
+}
+
+fn settle(port: u16, after_seq: u64, actor: &str, require_change: bool) -> Result<Value, String> {
+    wm_request(
+        port,
+        json!({
+            "op": "wait_settle",
+            "actor": actor,
+            "afterSeq": after_seq,
+            "requireChange": require_change,
+            "quietMs": 180,
+            "timeoutMs": 2500,
+        }),
+        8000,
+    )
+}
+
+fn spawn_window(
+    session: &WmSessionRecord,
+    cmd: &[String],
+    state: &Value,
+    target: &WmTarget,
+) -> Result<Value, String> {
+    let mut payload = Map::new();
+    payload.insert("op".into(), json!("spawn"));
+    payload.insert("cmd".into(), json!(cmd));
+    if cmd.first().map(String::as_str) == Some("chromium") {
+        if let Some(dir) = runtime_dir_of(session) {
+            let d = dir.to_string_lossy().into_owned();
+            payload.insert("env".into(), json!({ "XDG_CONFIG_HOME": d, "XDG_CACHE_HOME": d }));
+        }
+    }
+    if let Some(lbl) = &target.label {
+        payload.insert("label".into(), json!(lbl));
+    }
+    if let Some(st) = &target.status {
+        payload.insert("status".into(), json!(st));
+    }
+    let reply = wm_request(session.port, Value::Object(payload), 8000)?;
+    let frame_seq = state.get("frameSeq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let settled = settle(session.port, frame_seq, "agent", true)?;
+    let windows = settled
+        .get("windows")
+        .cloned()
+        .unwrap_or_else(|| wm_fetch_state(session.port, 3000).ok().and_then(|s| s.get("windows").cloned()).unwrap_or(json!([])));
+    Ok(json!({ "pid": reply.get("pid"), "windows": windows }))
+}
+
+pub fn spawn_in_wm_session(name: &str, target: &WmTarget) -> Result<Value, String> {
+    let session = required_record(name)?;
+    let cmds = launch_commands(&session, target)?;
+    if cmds.is_empty() {
+        return Err("spawn requires --terminal, --url http(s)://..., or --cmd \"<command>\"".into());
+    }
+    let mut last = Value::Null;
+    for cmd in &cmds {
+        let st = wm_fetch_state(session.port, 3000)?;
+        last = spawn_window(&session, cmd, &st, target)?;
+    }
+    Ok(last)
+}
+
+pub fn package_root_from_exe() -> PathBuf {
+    if let Ok(r) = env::var("AGENT_HARNESS_ROOT") {
+        if !r.is_empty() {
+            return PathBuf::from(r);
+        }
+    }
+    if let Ok(exe) = env::current_exe().and_then(fs::canonicalize) {
+        // `<root>/target/release/<bin>` -> up 3; `<root>/bin/<bin>` -> up 2
+        for anc in exe.ancestors().skip(1).take(4) {
+            if anc.join("src").join("rules").join("live-global-agents.md").is_file()
+                || anc.join("macos").join("App.swift").is_file()
+            {
+                return anc.to_path_buf();
+            }
+        }
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn ensure_mac_viewer_binary(package_root: &Path) -> Result<PathBuf, String> {
+    let src_dir = package_root.join("macos");
+    let mut sources = Vec::new();
+    let mut newest_src = std::time::UNIX_EPOCH;
+    for name in MACOS_VIEWER_SOURCES {
+        let p = src_dir.join(name);
+        if !p.is_file() {
+            return Err(format!("Missing native macOS viewer source: {}", p.display()));
+        }
+        if let Ok(mt) = fs::metadata(&p).and_then(|m| m.modified()) {
+            if mt > newest_src {
+                newest_src = mt;
+            }
+        }
+        sources.push(p);
+    }
+    let out_dir = harness_home().join("bin");
+    let out_bin = out_dir.join("agent-wm-view");
+    if let Ok(mt) = fs::metadata(&out_bin).and_then(|m| m.modified()) {
+        if mt >= newest_src {
+            return Ok(out_bin);
+        }
+    }
+    let _ = fs::create_dir_all(&out_dir);
+    let tmp_bin = out_dir.join(format!("agent-wm-view.{}.tmp", std::process::id()));
+    let mut args: Vec<String> = vec![
+        "-O".into(),
+        "-parse-as-library".into(),
+        "-module-cache-path".into(),
+        "/tmp/swift-module-cache".into(),
+        "-framework".into(),
+        "AppKit".into(),
+    ];
+    for s in &sources {
+        args.push(s.to_string_lossy().into_owned());
+    }
+    args.push("-o".into());
+    args.push(tmp_bin.to_string_lossy().into_owned());
+    let out = Command::new("swiftc")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("Failed invoking swiftc: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_bin);
+        return Err(format!(
+            "swiftc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    fs::rename(&tmp_bin, &out_bin).map_err(|e| {
+        let _ = fs::remove_file(&tmp_bin);
+        format!("Failed installing macOS viewer binary: {e}")
+    })?;
+    Ok(out_bin)
+}
+
+fn find_linux_viewer_binary(package_root: &Path) -> Option<PathBuf> {
+    if let Ok(b) = env::var("AGENT_WM_VIEW_BIN") {
+        let p = PathBuf::from(b);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut cands = vec![
+        package_root.join("target/release/agent-wm-view"),
+        PathBuf::from("/usr/local/bin/agent-wm-view"),
+        package_root.join("target/debug/agent-wm-view"),
+    ];
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            cands.push(dir.join("agent-wm-view"));
+        }
+    }
+    cands.into_iter().find(|p| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    })
+}
+
+pub fn open_wm_viewer(name: &str, package_root: &Path) -> Result<Value, String> {
+    let (viewer_kind, bin, child) = spawn_wm_viewer_child(name, package_root)?;
+    Ok(json!({
+        "viewer": viewer_kind,
+        "bin": bin,
+        "pid": child.id(),
+        "url": required_record(name)?.url,
+    }))
+}
+
+fn spawn_wm_viewer_child(
+    name: &str,
+    package_root: &Path,
+) -> Result<(&'static str, PathBuf, std::process::Child), String> {
+    let session = required_record(name)?;
+    let (viewer_kind, bin) = if env::consts::OS == "macos" {
+        ("native-macos", ensure_mac_viewer_binary(package_root)?)
+    } else if env::consts::OS == "linux" {
+        if env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
+            return Err("No WAYLAND_DISPLAY set for Linux `agent-wm-view`; use headless `wm act look --out <png>`".into());
+        }
+        let b = find_linux_viewer_binary(package_root)
+            .ok_or_else(|| "Linux viewport client `agent-wm-view` not found on PATH".to_string())?;
+        ("native-wayland", b)
+    } else {
+        return Err("Native viewport requires macOS or Linux Wayland".into());
+    };
+    let child = Command::new(&bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &session.port.to_string(),
+            "--title",
+            &format!("Agent WM — {}", session.name),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed launching {}: {e}", bin.display()))?;
+    Ok((viewer_kind, bin, child))
+}
+
+fn launch_backend(
+    rec: &mut WmSessionRecord,
+    native_bin: Option<&str>,
+    image: &str,
+    file: &Path,
+    project_dir: Option<&str>,
+    isolated: bool,
+    no_host_data: bool,
+) -> Result<Value, String> {
+    let isolated = isolated || no_host_data;
+    let dir = if native_bin.is_some() {
+        let d = PathBuf::from(format!("/tmp/agent-wm-session-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&d).map_err(|e| format!("Failed creating runtime dir: {e}"))?;
+        Some(d)
+    } else {
+        None
+    };
+    let sock = dir
+        .as_ref()
+        .map(|d| d.join("wm.sock").to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/tmp/agent-wm.sock".into());
+    rec.socket_path = Some(sock.clone());
+    let mut args = vec![
+        "--socket".into(),
+        sock,
+        "--size".into(),
+        rec.size.clone(),
+        "--layout".into(),
+        rec.layout.clone(),
+        "--view-port".into(),
+        rec.port.to_string(),
+    ];
+    if native_bin.is_none() {
+        args.push("--view-host".into());
+        args.push("0.0.0.0".into());
+    }
+    let mut child: Option<std::process::Child> = None;
+    let res = (|| -> Result<Value, String> {
+        if let Some(bin) = native_bin {
+            let mut cmd = Command::new(bin);
+            cmd.args(&args)
+                .env_remove("WAYLAND_DISPLAY")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(d) = &dir {
+                cmd.env("XDG_RUNTIME_DIR", d);
+            }
+            if isolated {
+                let iso_home = dir
+                    .as_ref()
+                    .map(|d| d.join("isolated-home"))
+                    .unwrap_or_else(|| env::temp_dir().join(format!("ah-iso-{}", now_ms())));
+                let _ = fs::create_dir_all(&iso_home);
+                cmd.env("AGENT_HARNESS_HOME", iso_home.join(".agent-harness"));
+                cmd.env("AGENT_HARNESS_LIVE_HOME", &iso_home);
+            }
+            if let Some(p) = project_dir {
+                if Path::new(p).is_dir() {
+                    cmd.current_dir(p);
+                }
+            }
+            let spawned = cmd.spawn().map_err(|e| format!("Failed spawning {bin}: {e}"))?;
+            rec.pid = Some(spawned.id());
+            child = Some(spawned);
+            persist_record(file, rec)?;
+        } else {
+            persist_record(file, rec)?;
+            let cname = rec.container_name.clone().unwrap_or_else(|| "agent-wm".into());
+            let mut dargs = vec!["run".into(), "-d".into(), "--rm".into()];
+            dargs.extend(build_docker_workspace_mounts(image, project_dir, isolated, no_host_data));
+            if !no_host_data {
+                if let Some(tz) = host_timezone() {
+                    dargs.push("-e".into());
+                    dargs.push(format!("TZ={tz}"));
+                }
+            }
+            dargs.extend([
+                "--name".into(),
+                cname,
+                "--add-host".into(),
+                "host.docker.internal:host-gateway".into(),
+                "-p".into(),
+                format!("127.0.0.1:{}:{}", rec.port, rec.port),
+                image.into(),
+                "agent-wm".into(),
+            ]);
+            dargs.extend(args);
+            let out = Command::new("docker")
+                .args(&dargs)
+                .output()
+                .map_err(|e| format!("Failed spawning docker: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "docker run failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(if native_bin.is_some() { 10 } else { 15 });
+        loop {
+            if let Some(c) = child.as_mut() {
+                if let Ok(Some(st)) = c.try_wait() {
+                    return Err(format!("agent-wm exited ({st})"));
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            match wm_fetch_state(rec.port, rem.clamp(100, 500)) {
+                Ok(state) => return Ok(state),
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!("Workspace failed to become ready at {}: {e}", rec.url));
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    })();
+
+    if let Err(err) = res {
+        if let Some(cname) = &rec.container_name {
+            if let Ok(logs) = Command::new("docker")
+                .args(["logs", "--tail", "50", cname])
+                .output()
+            {
+                let out = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&logs.stdout),
+                    String::from_utf8_lossy(&logs.stderr)
+                );
+                let trimmed = out.trim();
+                if !trimmed.is_empty() {
+                    return Err(format!("{err}\n{trimmed}"));
+                }
+            }
+        }
+        return Err(err);
+    }
+    res
+}
+
+pub fn start_wm_session(opts: &StartWmOptions, package_root: &Path) -> Result<Value, String> {
+    let name = opts.name.as_deref().unwrap_or("default");
+    with_lifecycle(name, |file| {
+        let existing = load_record(name)?;
+        let existing_state = existing
+            .as_ref()
+            .and_then(|s| wm_fetch_state(s.port, 3000).ok());
+        let (session, mut state, reused) = if let (Some(sess), Some(mut st)) = (existing.clone(), existing_state) {
+            for cmd in launch_commands(&sess, &opts.target)? {
+                spawn_window(&sess, &cmd, &st, &opts.target)?;
+                st = wm_fetch_state(sess.port, 3000)?;
+            }
+            (sess, st, true)
+        } else {
+            let size = opts.size.as_deref().unwrap_or("1440x900");
+            let layout = opts.layout.as_deref().unwrap_or("tile");
+            if !valid_viewport(size) {
+                return Err("--size requires a positive WxH".into());
+            }
+            if !matches!(layout, "tile" | "stack") {
+                return Err("--layout requires tile or stack".into());
+            }
+            if let Some(stale) = existing {
+                let _ = remove_backend(&stale);
+                let _ = fs::remove_file(file);
+            }
+            let port = match opts.port {
+                Some(p) => {
+                    check_port(p)?;
+                    p
+                }
+                None => pick_available_port(8088)?,
+            };
+            let url = wm_base_url(port)?;
+            let bin = native_wm_binary();
+            let image = opts
+                .docker_image
+                .clone()
+                .or_else(|| env::var("PI_SANDBOX_IMAGE").ok().filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| "pi-sandbox:latest".into());
+            let mut fresh = WmSessionRecord {
+                name: name.to_string(),
+                backend: if bin.is_some() { "native".into() } else { "docker".into() },
+                port,
+                url,
+                size: size.to_string(),
+                layout: layout.to_string(),
+                pid: None,
+                container_name: bin
+                    .is_none()
+                    .then(|| format!("agent-wm-{name}-{}-{}", std::process::id(), now_ms())),
+                socket_path: None,
+                project_dir: opts.project_dir.as_deref().map(|p| {
+                    fs::canonicalize(p)
+                        .unwrap_or_else(|_| PathBuf::from(p))
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+                created_at: format!("{}", now_ms()),
+            };
+            let cmds = launch_commands(&fresh, &opts.target)?;
+            match launch_backend(&mut fresh, bin.as_deref(), &image, file, opts.project_dir.as_deref(), opts.isolated, opts.no_host_data) {
+                Ok(mut st) => {
+                    for cmd in &cmds {
+                        spawn_window(&fresh, cmd, &st, &opts.target)?;
+                        st = wm_fetch_state(port, 3000)?;
+                    }
+                    (fresh, st, false)
+                }
+                Err(e) => {
+                    let _ = remove_backend(&fresh);
+                    let _ = fs::remove_file(file);
+                    return Err(e);
+                }
+            }
+        };
+        if opts.open_viewer {
+            let _ = open_wm_viewer(&session.name, package_root)?;
+        }
+        let mut out = serde_json::to_value(&session).unwrap_or(json!({}));
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("reused".into(), json!(reused));
+            obj.insert("state".into(), std::mem::take(&mut state));
+        }
+        Ok(out)
+    })
+}
+
+pub fn stop_wm_session(name: &str) -> Result<Value, String> {
+    with_lifecycle(name, |file| {
+        let Some(rec) = load_record(name)? else {
+            return Ok(json!({ "stopped": false }));
+        };
+        if owns_endpoint(&rec) {
+            let _ = wm_request(rec.port, json!({ "op": "shutdown" }), 1500);
+        }
+        remove_backend(&rec)?;
+        let _ = fs::remove_file(file);
+        Ok(json!({ "stopped": true }))
+    })
+}
+
+pub fn parse_action(action: &str, args: &[String]) -> Result<Value, String> {
+    let keys: &[&str] = match action {
+        "look" | "windows" | "status" | "clipboard-get" => &[],
+        "click" | "double-click" | "right-click" | "move" => &["x", "y"],
+        "drag" => &["x1", "y1", "x2", "y2"],
+        "scroll" => &["x", "y", "dy", "dx"],
+        "type" | "clipboard-set" => &["text"],
+        "key" => &["key"],
+        "focus" | "close" => &["windowId"],
+        "resize" => &["windowId", "width", "height"],
+        "layout" => &["mode"],
+        "wait" => &["ms"],
+        _ => return Err(format!("Unknown workspace action: {action}")),
+    };
+    let mut submit_enter = false;
+    // `--mods ctrl+shift` on pointer actions: keys held during the click/drag.
+    let mut modifiers: Vec<String> = Vec::new();
+    let mut args: Vec<String> = args.to_vec();
+    if matches!(action, "click" | "double-click" | "right-click" | "drag") {
+        if let Some(i) = args.iter().position(|a| a == "--mods") {
+            let spec = args.get(i + 1).cloned().ok_or("--mods needs e.g. ctrl or ctrl+shift")?;
+            args.drain(i..=i + 1);
+            for m in spec.split('+').filter(|m| !m.is_empty()) {
+                let m = m.to_ascii_lowercase();
+                if !matches!(m.as_str(), "ctrl" | "control" | "shift" | "alt" | "super" | "meta") {
+                    return Err(format!("Unknown modifier {m:?} (use ctrl, shift, alt, super)"));
+                }
+                modifiers.push(m);
+            }
+        }
+    }
+    let args: &[String] = &args;
+    let effective: Vec<String> = if keys.first() == Some(&"text") && !args.is_empty() {
+        let mut parts: Vec<&str> = args.iter().map(String::as_str).collect();
+        if action == "type" && parts.last() == Some(&"--enter") {
+            submit_enter = true;
+            parts.pop();
+        }
+        if parts.is_empty() {
+            Vec::new()
+        } else {
+            vec![parts.join(" ")]
+        }
+    } else {
+        args.to_vec()
+    };
+    let optional = usize::from(matches!(action, "wait" | "scroll"));
+    if effective.len() < keys.len().saturating_sub(optional) || effective.len() > keys.len() {
+        return Err(format!("Expected: {action} {}", keys.join(" ")));
+    }
+    let mut payload = Map::new();
+    payload.insert("op".into(), json!(action.replace('-', "_")));
+    if action == "double-click" {
+        payload.insert("op".into(), json!("click"));
+        payload.insert("count".into(), json!(2));
+    } else if action == "right-click" {
+        payload.insert("op".into(), json!("click"));
+        payload.insert("button".into(), json!("right"));
+    }
+    for (i, arg) in effective.iter().enumerate() {
+        let key = keys[i];
+        if key == "mode" && !matches!(arg.as_str(), "tile" | "stack") {
+            return Err("Expected layout tile or stack".into());
+        }
+        if matches!(key, "text" | "key" | "mode") {
+            payload.insert(key.into(), json!(arg));
+            continue;
+        }
+        let n: f64 = arg
+            .trim()
+            .parse()
+            .map_err(|_| format!("Expected numeric {key}"))?;
+        if !n.is_finite() {
+            return Err(format!("Expected numeric {key}"));
+        }
+        if matches!(key, "width" | "height" | "windowId") && (n.fract() != 0.0 || n < 1.0) {
+            return Err(format!("Expected positive integer {key}"));
+        }
+        if key == "ms" && (n.fract() != 0.0 || !(0.0..=2_147_483_647.0).contains(&n)) {
+            return Err("Invalid wait duration".into());
+        }
+        if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
+            payload.insert(key.into(), json!(n as i64));
+        } else {
+            payload.insert(key.into(), json!(n));
+        }
+    }
+    if submit_enter {
+        payload.insert("submit".into(), json!(true));
+    }
+    if !modifiers.is_empty() {
+        payload.insert("modifiers".into(), json!(modifiers));
+    }
+    Ok(Value::Object(payload))
+}
+
+fn record_wm_telemetry(op: &str, ok: bool, actor: &str) {
+    let dir = harness_home().join("wm");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("telemetry.jsonl"))
+    {
+        let _ = writeln!(
+            f,
+            "{}",
+            json!({ "ts": now_ms(), "op": op, "ok": ok, "actor": actor })
+        );
+    }
+}
+
+pub fn act_in_wm_session(
+    name: &str,
+    action: &str,
+    args: &[String],
+    out_path: Option<&str>,
+    actor: &str,
+) -> Result<Value, String> {
+    if !matches!(actor, "agent" | "human") {
+        return Err("--actor requires agent or human".into());
+    }
+    let mut payload = parse_action(action, args)?;
+    let session = required_record(name)?;
+    if action == "wait" {
+        let ms = payload.get("ms").and_then(|v| v.as_u64()).unwrap_or(180);
+        thread::sleep(Duration::from_millis(ms));
+    }
+    let state = wm_fetch_state(session.port, 3000)?;
+    if matches!(action, "windows" | "status") {
+        record_wm_telemetry(action, true, actor);
+        return Ok(state);
+    }
+    let frame_seq = state.get("frameSeq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut result = json!({
+        "frameSeq": frame_seq,
+        "windows": state.get("windows").cloned().unwrap_or(json!([])),
+        "layout": state.get("layout").cloned().unwrap_or(json!("tile")),
+    });
+    if !matches!(action, "look" | "wait") {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("actor".into(), json!(actor));
+        }
+        match wm_request(session.port, payload, 8000) {
+            Ok(r) => {
+                result = r;
+                record_wm_telemetry(action, true, actor);
+            }
+            Err(e) => {
+                record_wm_telemetry(action, false, actor);
+                return Err(e);
+            }
+        }
+        if action != "clipboard-get" {
+            let _ = settle(session.port, frame_seq, actor, action != "clipboard-set");
+        }
+    } else {
+        record_wm_telemetry(action, true, actor);
+    }
+    if let Some(p) = out_path {
+        let png = wm_fetch_png(session.port, 5000)?;
+        fs::write(p, png).map_err(|e| format!("Failed writing {p}: {e}"))?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("path".into(), json!(p));
+        }
+    }
+    Ok(result)
+}
+
+fn is_workspace_stale(session: &WmSessionRecord, state: &Value, project_dir: &str, image: &str) -> bool {
+    let has_toolbar = state
+        .get("toolbar")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if !has_toolbar {
+        return true;
+    }
+    if let Some(sp) = &session.project_dir {
+        let a = fs::canonicalize(sp).unwrap_or_else(|_| PathBuf::from(sp));
+        let b = fs::canonicalize(project_dir).unwrap_or_else(|_| PathBuf::from(project_dir));
+        if a != b {
+            return true;
+        }
+    }
+    if session.backend == "docker" {
+        if session.project_dir.is_none() {
+            return true;
+        }
+        if let Some(cname) = &session.container_name {
+            let cur = Command::new("docker")
+                .args(["inspect", "--format", "{{.Image}}", cname])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            let want = Command::new("docker")
+                .args(["image", "inspect", "--format", "{{.Id}}", image])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if !cur.is_empty() && !want.is_empty() && cur != want {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn open_agent_harness_workspace(
+    project_dir: &str,
+    name: &str,
+    port: Option<u16>,
+    no_open: bool,
+    isolated: bool,
+    no_host_data: bool,
+    wait_viewer: bool,
+    docker_image: Option<&str>,
+    package_root: &Path,
+) -> Result<Value, String> {
+    let isolated = isolated || no_host_data;
+    let abs_proj = fs::canonicalize(project_dir)
+        .unwrap_or_else(|_| PathBuf::from(project_dir))
+        .to_string_lossy()
+        .into_owned();
+    let image = docker_image
+        .map(String::from)
+        .or_else(|| env::var("PI_SANDBOX_IMAGE").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "pi-sandbox:latest".into());
+    if isolated {
+        let _ = stop_wm_session(name);
+    } else if let Ok(Some(existing)) = load_record(name) {
+        if let Ok(st) = wm_fetch_state(existing.port, 3000) {
+            if is_workspace_stale(&existing, &st, &abs_proj, &image) {
+                let _ = stop_wm_session(name);
+            }
+        }
+    }
+    let mut started = start_wm_session(
+        &StartWmOptions {
+            name: Some(name.into()),
+            port,
+            size: Some("1440x900".into()),
+            layout: Some("tile".into()),
+            open_viewer: false,
+            isolated,
+            no_host_data,
+            docker_image: Some(image),
+            project_dir: Some(abs_proj.clone()),
+            target: WmTarget::default(),
+        },
+        package_root,
+    )?;
+    let sess_port = started.get("port").and_then(|v| v.as_u64()).unwrap_or(8088) as u16;
+    let has_toolbar = started
+        .pointer("/state/toolbar")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if !has_toolbar {
+        let _ = wm_request(sess_port, json!({ "op": "set_dashboard_url", "url": "native" }), 8000);
+        if let Ok(st) = wm_fetch_state(sess_port, 3000) {
+            if let Some(obj) = started.as_object_mut() {
+                obj.insert("state".into(), st);
+            }
+        }
+    }
+    let can_open_viewer = !no_open
+        && (env::consts::OS == "macos"
+            || (env::consts::OS == "linux"
+                && !env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty()));
+    let viewer = if can_open_viewer {
+        let (kind, bin, mut child) = spawn_wm_viewer_child(name, package_root)?;
+        let pid = child.id();
+        if wait_viewer {
+            let _ = child.wait();
+            let _ = stop_wm_session(name);
+        }
+        Some(json!({ "viewer": kind, "bin": bin, "pid": pid, "url": started["url"] }))
+    } else {
+        None
+    };
+    if let Some(obj) = started.as_object_mut() {
+        obj.insert("projectDir".into(), json!(abs_proj));
+        obj.insert("isolated".into(), json!(isolated));
+        obj.insert("viewer".into(), viewer.unwrap_or(Value::Null));
+    }
+    Ok(started)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_loopback_urls_for_docker_preserving_scheme_and_query() {
+        assert_eq!(
+            rewrite_url_for_docker("http://127.0.0.1:4173/app?a=1#h"),
+            "http://host.docker.internal:4173/app?a=1#h"
+        );
+        assert_eq!(
+            rewrite_url_for_docker("https://localhost:8443/x"),
+            "https://host.docker.internal:8443/x"
+        );
+        assert_eq!(
+            rewrite_url_for_docker("https://example.com:8443/x"),
+            "https://example.com:8443/x"
+        );
+    }
+
+    #[test]
+    fn parses_actions_and_builds_surface_launch_commands() {
+        let act = parse_action("double-click", &["100".into(), "200".into()]).unwrap();
+        assert_eq!(act["op"], "click");
+        assert_eq!(act["count"], 2);
+        assert_eq!(act["x"], 100);
+        let cmd = build_surface_launch_cmd(None, None, Some("top -b"), None, "1280x800", true).unwrap();
+        assert_eq!(cmd, vec!["foot", "--", "top", "-b"]);
+        assert!(parse_action("resize", &["0".into(), "100".into(), "100".into()]).is_err());
+    }
+}

@@ -1,0 +1,26 @@
+{
+  "about": "Everyday desktop goals for agent-wm as a general Linux WM, phrased as a person would ask, with no UI or WM-feature hints. Every run starts from the same seeded home (fixtures.sh) in a neutral workspace. Outcomes are judged only by verify.py against files/state in the container, never by the actor's own report.",
+  "split": "dev",
+  "workflows": [
+    {
+      "id": "offsite",
+      "goal": "Your team emailed an invite for the spring offsite and you downloaded it. Save the offsite's date and location in a note called offsite.txt in your Documents folder."
+    },
+    {
+      "id": "tidy-downloads",
+      "goal": "Your Downloads folder is cluttered. Move the photos into Pictures and the PDFs into Documents."
+    },
+    {
+      "id": "shopping-list",
+      "goal": "You saved a lasagna recipe from the web earlier. Make a shopping list of everything it needs in a text file called shopping.txt in your home folder."
+    },
+    {
+      "id": "receipts-total",
+      "goal": "How much did you spend this week? Your purchases are listed in receipts.txt. Add the week's total as a new last line of that file."
+    },
+    {
+      "id": "wifi-photo",
+      "goal": "You took a photo of the wifi password at a café. Find it and write just the password into wifi.txt in your home folder."
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "name": "agent-harness",
+  "version": "0.1.0",
+  "description": "agent-wm: a shared Wayland desktop that humans and AI agents drive through the same surface, with session telemetry and the blind-check verifier.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agent-harness": "./bin/agent-harness",
+    "blind-check": "./bin/blind-check",
+    "data-probe": "./bin/data-probe"
+  },
+  "files": [
+    "README.md",
+    "bin/",
+    "macos/",
+    "src/rules/",
+    "extensions/context-hygiene/"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

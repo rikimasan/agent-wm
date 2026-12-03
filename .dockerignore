@@ -1,0 +1,14 @@
+# Keep Docker build context lean when building `sandbox/Dockerfile` from repo root
+*
+!Cargo.toml
+!crates/
+!crates/**
+!wm/
+!wm/**
+!sandbox/
+!sandbox/**
+target/
+wm/target/
+wm/.verify/
+sandbox/.agy-auth/
+sandbox/.colab-auth/

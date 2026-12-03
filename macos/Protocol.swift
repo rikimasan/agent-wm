@@ -1,0 +1,289 @@
+import CoreGraphics
+import Foundation
+
+// The agent-wm viewer protocol, exactly as the Linux `agent-wm-view` uses it:
+//   GET  /stream       framed change notices (8-byte header: type at [0], LE u32 length at [4..8])
+//   GET  /frame.rgba   the composed screen (X-Width / X-Height headers, RGBA body)
+//   POST /act          input: click / drag / scroll / raw_key, with "actor": "human"
+// The viewer draws nothing of its own; everything on screen comes from agent-wm.
+
+private let msgSceneJson: UInt8 = 1
+
+struct ComposedFrame {
+    let width: Int
+    let height: Int
+    let image: CGImage
+}
+
+/// Follows `/stream` and fetches the composed frame whenever agent-wm reports a change.
+/// Callbacks run on the stream thread; the caller hops to the main thread.
+final class FrameStream: @unchecked Sendable {
+    private let host: String
+    private let port: UInt16
+    private let fdLock = NSLock()
+    private var currentFd: Int32 = -1
+    private var stopped = false
+
+    var onFrame: ((ComposedFrame) -> Void)?
+    var onConnectionChanged: ((Bool) -> Void)?
+
+    init(host: String, port: UInt16) {
+        self.host = host
+        self.port = port
+    }
+
+    func start() {
+        let thread = Thread { [weak self] in self?.run() }
+        thread.name = "agent-wm-view-stream"
+        thread.start()
+    }
+
+    func stop() {
+        fdLock.lock()
+        stopped = true
+        let fd = currentFd
+        currentFd = -1
+        fdLock.unlock()
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+        }
+    }
+
+    private var isStopped: Bool {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        return stopped
+    }
+
+    private func run() {
+        var backoff = 0.12
+        while !isStopped {
+            if let frame = fetchFrame(host: host, port: port) {
+                onFrame?(frame)
+            }
+            let fd = connectTcp(host: host, port: port)
+            guard fd >= 0 else {
+                onConnectionChanged?(false)
+                Thread.sleep(forTimeInterval: backoff)
+                backoff = min(backoff * 2, 2.0)
+                continue
+            }
+            fdLock.lock()
+            currentFd = fd
+            fdLock.unlock()
+            defer {
+                fdLock.lock()
+                if currentFd == fd { currentFd = -1 }
+                fdLock.unlock()
+                Darwin.close(fd)
+            }
+            let req = "GET /stream HTTP/1.1\r\nHost: \(host):\(port)\r\nConnection: close\r\n\r\n"
+            guard writeAll(fd: fd, data: Data(req.utf8)),
+                  let status = readStatusAndSkipHeaders(fd: fd), status == 200
+            else {
+                onConnectionChanged?(false)
+                Thread.sleep(forTimeInterval: backoff)
+                backoff = min(backoff * 2, 2.0)
+                continue
+            }
+            backoff = 0.12
+            onConnectionChanged?(true)
+            var header = [UInt8](repeating: 0, count: 8)
+            while !isStopped, readExact(fd: fd, into: &header) {
+                let len = Int(UInt32(header[4]) | UInt32(header[5]) << 8 | UInt32(header[6]) << 16 | UInt32(header[7]) << 24)
+                if len > 64 * 1024 * 1024 { break }
+                // Per-window textures and heartbeats are not needed: the composed frame is the screen.
+                guard skip(fd: fd, count: len) else { break }
+                if header[0] == msgSceneJson, let frame = fetchFrame(host: host, port: port) {
+                    onFrame?(frame)
+                }
+            }
+            onConnectionChanged?(false)
+        }
+    }
+}
+
+/// Sends `/act` requests in order on one keep-alive connection. Order matters: a key release
+/// must never overtake its press. Failures are reported, never silently dropped.
+final class ActionClient: @unchecked Sendable {
+    private let host: String
+    private let port: UInt16
+    private let queue = DispatchQueue(label: "agent-wm-view-actions", qos: .userInteractive)
+    private var fd: Int32 = -1
+
+    init(host: String, port: UInt16) {
+        self.host = host
+        self.port = port
+    }
+
+    func send(_ op: [String: Any]) {
+        var payload = op
+        payload["actor"] = "human"
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        queue.async { [self] in
+            if let err = post(body: body) {
+                fputs("agent-wm-view: \(op["op"] ?? "?") failed: \(err)\n", stderr)
+            }
+        }
+    }
+
+    /// Returns nil on success, else a description. Retries once on a stale keep-alive socket.
+    private func post(body: Data) -> String? {
+        for attempt in 0..<2 {
+            if fd < 0 {
+                fd = connectTcp(host: host, port: port)
+                if fd < 0 { return "cannot connect to \(host):\(port)" }
+            }
+            var wire = Data("POST /act HTTP/1.1\r\nHost: \(host):\(port)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n".utf8)
+            wire.append(body)
+            if writeAll(fd: fd, data: wire), let (status, headers, reply) = readResponse(fd: fd) {
+                if headers["connection"] == "close" {
+                    Darwin.close(fd)
+                    fd = -1
+                }
+                guard status == 200 else { return "HTTP \(status): \(String(decoding: reply, as: UTF8.self))" }
+                if let obj = try? JSONSerialization.jsonObject(with: reply) as? [String: Any],
+                   obj["ok"] as? Bool == false {
+                    return obj["error"] as? String ?? "rejected"
+                }
+                return nil
+            }
+            Darwin.close(fd)
+            fd = -1
+            if attempt == 1 { return "connection lost" }
+        }
+        return "unreachable"
+    }
+}
+
+// MARK: - HTTP over a blocking socket (loopback only; mirrors the Linux viewer's std::net code)
+
+private func fetchFrame(host: String, port: UInt16) -> ComposedFrame? {
+    let fd = connectTcp(host: host, port: port)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+    let req = "GET /frame.rgba HTTP/1.1\r\nHost: \(host):\(port)\r\nConnection: close\r\n\r\n"
+    guard writeAll(fd: fd, data: Data(req.utf8)),
+          let (status, headers, body) = readResponse(fd: fd), status == 200,
+          let w = headers["x-width"].flatMap(Int.init), let h = headers["x-height"].flatMap(Int.init),
+          w > 0, h > 0, body.count >= w * h * 4,
+          let provider = CGDataProvider(data: body as CFData),
+          let image = CGImage(
+              width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+              // agent-wm frames are opaque; ignore the alpha byte like the Linux viewer does.
+              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+              provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    else { return nil }
+    return ComposedFrame(width: w, height: h, image: image)
+}
+
+private func connectTcp(host: String, port: UInt16) -> Int32 {
+    var hints = addrinfo()
+    hints.ai_socktype = SOCK_STREAM
+    hints.ai_family = AF_UNSPEC
+    var res: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, String(port), &hints, &res) == 0 else { return -1 }
+    defer { freeaddrinfo(res) }
+    var cur = res
+    while let info = cur {
+        let fd = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+        if fd >= 0 {
+            var one: Int32 = 1
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 { return fd }
+            Darwin.close(fd)
+        }
+        cur = info.pointee.ai_next
+    }
+    return -1
+}
+
+private func writeAll(fd: Int32, data: Data) -> Bool {
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return data.isEmpty }
+        var off = 0
+        while off < data.count {
+            let n = Darwin.send(fd, base + off, data.count - off, 0)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { return false }
+            off += n
+        }
+        return true
+    }
+}
+
+private func readRaw(fd: Int32, _ ptr: UnsafeMutableRawPointer, _ count: Int) -> Bool {
+    var off = 0
+    while off < count {
+        let n = Darwin.recv(fd, ptr + off, count - off, 0)
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { return false }
+        off += n
+    }
+    return true
+}
+
+private func readExact(fd: Int32, into buf: inout [UInt8]) -> Bool {
+    let count = buf.count
+    return buf.withUnsafeMutableBytes { raw in raw.baseAddress.map { readRaw(fd: fd, $0, count) } ?? (count == 0) }
+}
+
+private func skip(fd: Int32, count: Int) -> Bool {
+    var left = count
+    var scratch = [UInt8](repeating: 0, count: min(count, 1 << 20))
+    while left > 0 {
+        let n = min(left, scratch.count)
+        let ok = scratch.withUnsafeMutableBytes { readRaw(fd: fd, $0.baseAddress!, n) }
+        if !ok { return false }
+        left -= n
+    }
+    return true
+}
+
+/// Reads a status line and headers (lower-cased names). Bounded at 16 KiB.
+private func readHead(fd: Int32) -> (Int, [String: String])? {
+    var bytes: [UInt8] = []
+    var b: UInt8 = 0
+    while bytes.count < 16384 {
+        guard readRaw(fd: fd, &b, 1) else { return nil }
+        bytes.append(b)
+        if bytes.count >= 4 && bytes.suffix(4) == [13, 10, 13, 10] { break }
+    }
+    let lines = String(decoding: bytes, as: UTF8.self).components(separatedBy: "\r\n")
+    guard let first = lines.first, let status = first.split(separator: " ").dropFirst().first.flatMap({ Int($0) })
+    else { return nil }
+    var headers: [String: String] = [:]
+    for line in lines.dropFirst() {
+        guard let colon = line.firstIndex(of: ":") else { continue }
+        headers[line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()] =
+            line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
+    }
+    return (status, headers)
+}
+
+private func readStatusAndSkipHeaders(fd: Int32) -> Int? {
+    readHead(fd: fd)?.0
+}
+
+/// Reads a response with a Content-Length body, or to EOF when the server closes the connection.
+private func readResponse(fd: Int32) -> (Int, [String: String], Data)? {
+    guard let (status, headers) = readHead(fd: fd) else { return nil }
+    if let len = headers["content-length"].flatMap(Int.init) {
+        var body = Data(count: len)
+        let ok = body.withUnsafeMutableBytes { raw in raw.baseAddress.map { readRaw(fd: fd, $0, len) } ?? (len == 0) }
+        return ok ? (status, headers, body) : nil
+    }
+    var body = Data()
+    var chunk = [UInt8](repeating: 0, count: 1 << 16)
+    while true {
+        let n = chunk.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress!, $0.count, 0) }
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { break }
+        body.append(contentsOf: chunk[0..<n])
+    }
+    return (status, headers, body)
+}
