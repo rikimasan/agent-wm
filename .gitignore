@@ -16,3 +16,5 @@ evals/greenfield/workbenches/
 sandbox/.agy-auth/
 sandbox/.colab-auth/
 __pycache__/
+# Run results and transcripts never belong in the public repo
+evals/results/

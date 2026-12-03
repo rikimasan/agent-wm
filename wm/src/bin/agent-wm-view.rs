@@ -52,12 +52,22 @@ struct SharedFrame {
     closed: AtomicBool,
 }
 
+/// `Authorization` header line for agent-wm, from `AGENT_WM_TOKEN` (set by agent-harness when
+/// it launches the viewer).
+fn auth_header() -> String {
+    env::var("AGENT_WM_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default()
+}
+
 fn fetch_frame_rgba(host: &str, port: u16) -> Option<(u32, u32, Vec<u8>)> {
     let mut stream = TcpStream::connect((host, port)).ok()?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let req = format!("GET /frame.rgba HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    let req = format!("GET /frame.rgba HTTP/1.1\r\nHost: {host}:{port}\r\n{}Connection: close\r\n\r\n", auth_header());
     stream.write_all(req.as_bytes()).ok()?;
     let mut raw = Vec::with_capacity(4 * 1024 * 1024);
     stream.read_to_end(&mut raw).ok()?;
@@ -94,7 +104,8 @@ fn post_act(host: &str, port: u16, payload: &Value) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let body = serde_json::to_vec(payload).unwrap_or_default();
     let req = format!(
-        "POST /act HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /act HTTP/1.1\r\nHost: {host}:{port}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        auth_header(),
         body.len()
     );
     if stream.write_all(req.as_bytes()).is_ok() && stream.write_all(&body).is_ok() {
@@ -139,7 +150,8 @@ fn start_stream_thread(host: String, port: u16, shared: Arc<SharedFrame>, stop: 
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let req = format!(
-                    "GET /stream HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+                    "GET /stream HTTP/1.1\r\nHost: {host}:{port}\r\n{}Connection: close\r\n\r\n",
+                    auth_header()
                 );
                 if stream.write_all(req.as_bytes()).is_err() {
                     thread::sleep(Duration::from_millis(120));

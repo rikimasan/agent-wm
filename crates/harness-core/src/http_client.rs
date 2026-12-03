@@ -64,6 +64,7 @@ pub fn http_request(
     url: &str,
     body: Option<&[u8]>,
     content_type: Option<&str>,
+    bearer: Option<&str>,
     timeout_ms: u64,
 ) -> Result<HttpResponse, String> {
     let (host, port, path) = parse_url_host_port_path(url)?;
@@ -83,6 +84,9 @@ pub fn http_request(
     );
     if let Some(ct) = content_type {
         req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(token) = bearer {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
     if !payload.is_empty() || method == "POST" {
         req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
@@ -141,7 +145,11 @@ pub fn http_request(
 }
 
 pub fn http_get_json(url: &str, timeout_ms: u64) -> Result<Value, String> {
-    let resp = http_request("GET", url, None, None, timeout_ms)?;
+    http_get_json_auth(url, None, timeout_ms)
+}
+
+pub fn http_get_json_auth(url: &str, bearer: Option<&str>, timeout_ms: u64) -> Result<Value, String> {
+    let resp = http_request("GET", url, None, None, bearer, timeout_ms)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!(
             "{url}: HTTP {}: {}",
@@ -153,7 +161,11 @@ pub fn http_get_json(url: &str, timeout_ms: u64) -> Result<Value, String> {
 }
 
 pub fn http_get_bytes(url: &str, timeout_ms: u64) -> Result<Vec<u8>, String> {
-    let resp = http_request("GET", url, None, None, timeout_ms)?;
+    http_get_bytes_auth(url, None, timeout_ms)
+}
+
+pub fn http_get_bytes_auth(url: &str, bearer: Option<&str>, timeout_ms: u64) -> Result<Vec<u8>, String> {
+    let resp = http_request("GET", url, None, None, bearer, timeout_ms)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!(
             "{url}: HTTP {}: {}",
@@ -165,8 +177,17 @@ pub fn http_get_bytes(url: &str, timeout_ms: u64) -> Result<Vec<u8>, String> {
 }
 
 pub fn http_post_json(url: &str, payload: &Value, timeout_ms: u64) -> Result<Value, String> {
+    http_post_json_auth(url, payload, None, timeout_ms)
+}
+
+pub fn http_post_json_auth(
+    url: &str,
+    payload: &Value,
+    bearer: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Value, String> {
     let bytes = serde_json::to_vec(payload).map_err(|e| format!("JSON encode error: {e}"))?;
-    let resp = http_request("POST", url, Some(&bytes), Some("application/json"), timeout_ms)?;
+    let resp = http_request("POST", url, Some(&bytes), Some("application/json"), bearer, timeout_ms)?;
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
     if !(200..300).contains(&resp.status) {
         let msg = parsed

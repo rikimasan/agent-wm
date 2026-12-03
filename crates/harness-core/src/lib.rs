@@ -41,6 +41,16 @@ pub fn shared_tools_dir() -> PathBuf {
     harness_home().join("shared-tools")
 }
 
+/// 128-bit random hex token from the OS CSPRNG (URLs, bearer tokens).
+pub fn random_hex_token() -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| format!("Failed reading /dev/urandom: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -5,9 +5,17 @@ import Foundation
 //   GET  /stream       framed change notices (8-byte header: type at [0], LE u32 length at [4..8])
 //   GET  /frame.rgba   the composed screen (X-Width / X-Height headers, RGBA body)
 //   POST /act          input: click / drag / scroll / raw_key, with "actor": "human"
+// Every request carries `Authorization: Bearer $AGENT_WM_TOKEN`.
 // The viewer draws nothing of its own; everything on screen comes from agent-wm.
 
 private let msgSceneJson: UInt8 = 1
+
+/// `Authorization` header line for agent-wm, from `AGENT_WM_TOKEN` (set by agent-harness when it
+/// launches the viewer). agent-wm rejects requests without it.
+private let authHeader: String = {
+    guard let token = ProcessInfo.processInfo.environment["AGENT_WM_TOKEN"], !token.isEmpty else { return "" }
+    return "Authorization: Bearer \(token)\r\n"
+}()
 
 struct ComposedFrame {
     let width: Int
@@ -77,7 +85,7 @@ final class FrameStream: @unchecked Sendable {
                 fdLock.unlock()
                 Darwin.close(fd)
             }
-            let req = "GET /stream HTTP/1.1\r\nHost: \(host):\(port)\r\nConnection: close\r\n\r\n"
+            let req = "GET /stream HTTP/1.1\r\nHost: \(host):\(port)\r\n\(authHeader)Connection: close\r\n\r\n"
             guard writeAll(fd: fd, data: Data(req.utf8)),
                   let status = readStatusAndSkipHeaders(fd: fd), status == 200
             else {
@@ -134,7 +142,7 @@ final class ActionClient: @unchecked Sendable {
                 fd = connectTcp(host: host, port: port)
                 if fd < 0 { return "cannot connect to \(host):\(port)" }
             }
-            var wire = Data("POST /act HTTP/1.1\r\nHost: \(host):\(port)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n".utf8)
+            var wire = Data("POST /act HTTP/1.1\r\nHost: \(host):\(port)\r\n\(authHeader)Content-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n".utf8)
             wire.append(body)
             if writeAll(fd: fd, data: wire), let (status, headers, reply) = readResponse(fd: fd) {
                 if headers["connection"] == "close" {
@@ -162,7 +170,7 @@ private func fetchFrame(host: String, port: UInt16) -> ComposedFrame? {
     let fd = connectTcp(host: host, port: port)
     guard fd >= 0 else { return nil }
     defer { Darwin.close(fd) }
-    let req = "GET /frame.rgba HTTP/1.1\r\nHost: \(host):\(port)\r\nConnection: close\r\n\r\n"
+    let req = "GET /frame.rgba HTTP/1.1\r\nHost: \(host):\(port)\r\n\(authHeader)Connection: close\r\n\r\n"
     guard writeAll(fd: fd, data: Data(req.utf8)),
           let (status, headers, body) = readResponse(fd: fd), status == 200,
           let w = headers["x-width"].flatMap(Int.init), let h = headers["x-height"].flatMap(Int.init),

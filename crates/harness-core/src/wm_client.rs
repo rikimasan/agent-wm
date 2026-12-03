@@ -17,8 +17,8 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     agent_homes::{self, agents_root, credentials_dir, ConfigDirs, CONTAINER_CREDENTIALS, CONTAINER_WORKSPACE},
-    harness_home, home_dir, shared_tools_dir,
-    http_client::{http_get_bytes, http_get_json, http_post_json},
+    harness_home, home_dir, random_hex_token, shared_tools_dir,
+    http_client::{http_get_bytes_auth, http_get_json_auth, http_post_json_auth},
     now_ms,
 };
 
@@ -50,7 +50,39 @@ pub struct WmSessionRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_dir: Option<String>,
     pub created_at: String,
+    /// Bearer token agent-wm requires on every HTTP request (see `WmEndpoint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
+
+impl WmSessionRecord {
+    pub fn endpoint(&self) -> Result<WmEndpoint, String> {
+        Ok(WmEndpoint { base: wm_base_url(self.port)?, token: self.token.clone() })
+    }
+}
+
+/// An agent-wm HTTP endpoint and the bearer token it requires. Every request to agent-wm goes
+/// through this, so none can be sent without the token.
+#[derive(Clone, Debug)]
+pub struct WmEndpoint {
+    pub base: String,
+    pub token: Option<String>,
+}
+
+impl WmEndpoint {
+    pub fn get_json(&self, path: &str, timeout_ms: u64) -> Result<Value, String> {
+        http_get_json_auth(&format!("{}{path}", self.base), self.token.as_deref(), timeout_ms)
+    }
+    pub fn get_bytes(&self, path: &str, timeout_ms: u64) -> Result<Vec<u8>, String> {
+        http_get_bytes_auth(&format!("{}{path}", self.base), self.token.as_deref(), timeout_ms)
+    }
+    pub fn post_json(&self, path: &str, payload: &Value, timeout_ms: u64) -> Result<Value, String> {
+        http_post_json_auth(&format!("{}{path}", self.base), payload, self.token.as_deref(), timeout_ms)
+    }
+}
+
+/// Where agent-wm reads its token inside the container.
+const CONTAINER_TOKEN_FILE: &str = "/run/agent-wm/token";
 
 #[derive(Clone, Debug, Default)]
 pub struct WmTarget {
@@ -233,13 +265,12 @@ pub fn wm_base_url(port: u16) -> Result<String, String> {
     Ok(format!("http://127.0.0.1:{port}"))
 }
 
-pub fn wm_request(port: u16, mut payload: Value, timeout_ms: u64) -> Result<Value, String> {
+pub fn wm_request(ep: &WmEndpoint, mut payload: Value, timeout_ms: u64) -> Result<Value, String> {
     if let Some(obj) = payload.as_object_mut() {
         obj.entry("actor".to_string())
             .or_insert_with(|| Value::String("agent".into()));
     }
-    let url = format!("{}/act", wm_base_url(port)?);
-    let body = http_post_json(&url, &payload, timeout_ms)?;
+    let body = ep.post_json("/act", &payload, timeout_ms)?;
     if body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("act");
         let err = body
@@ -251,9 +282,8 @@ pub fn wm_request(port: u16, mut payload: Value, timeout_ms: u64) -> Result<Valu
     Ok(body)
 }
 
-pub fn wm_fetch_state(port: u16, timeout_ms: u64) -> Result<Value, String> {
-    let url = format!("{}/state.json", wm_base_url(port)?);
-    let state = http_get_json(&url, timeout_ms)?;
+pub fn wm_fetch_state(ep: &WmEndpoint, timeout_ms: u64) -> Result<Value, String> {
+    let state = ep.get_json("/state.json", timeout_ms)?;
     if !state.get("windows").is_some_and(|w| w.is_array())
         || !state.get("frameSeq").is_some_and(|f| f.is_u64())
     {
@@ -262,9 +292,8 @@ pub fn wm_fetch_state(port: u16, timeout_ms: u64) -> Result<Value, String> {
     Ok(state)
 }
 
-pub fn wm_fetch_png(port: u16, timeout_ms: u64) -> Result<Vec<u8>, String> {
-    let url = format!("{}/frame.png", wm_base_url(port)?);
-    http_get_bytes(&url, timeout_ms)
+pub fn wm_fetch_png(ep: &WmEndpoint, timeout_ms: u64) -> Result<Vec<u8>, String> {
+    ep.get_bytes("/frame.png", timeout_ms)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -290,6 +319,15 @@ fn load_record(name: &str) -> Result<Option<WmSessionRecord>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("Failed reading {}: {e}", path.display())),
     }
+}
+
+/// All recorded workspace sessions (unreadable records are skipped).
+pub fn list_records() -> Vec<WmSessionRecord> {
+    let Ok(rd) = fs::read_dir(harness_home().join("wm")) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok())
+        .collect()
 }
 
 fn required_record(name: &str) -> Result<WmSessionRecord, String> {
@@ -359,7 +397,7 @@ pub fn get_wm_status(name: &str) -> Result<Value, String> {
     let session = load_record(name)?;
     let state = session
         .as_ref()
-        .and_then(|s| wm_fetch_state(s.port, 3000).ok());
+        .and_then(|s| s.endpoint().and_then(|ep| wm_fetch_state(&ep, 3000)).ok());
     Ok(json!({
         "active": state.is_some(),
         "session": session,
@@ -637,9 +675,9 @@ fn launch_commands(session: &WmSessionRecord, target: &WmTarget) -> Result<Vec<V
     Ok(cmds)
 }
 
-fn settle(port: u16, after_seq: u64, actor: &str, require_change: bool) -> Result<Value, String> {
+fn settle(ep: &WmEndpoint, after_seq: u64, actor: &str, require_change: bool) -> Result<Value, String> {
     wm_request(
-        port,
+        ep,
         json!({
             "op": "wait_settle",
             "actor": actor,
@@ -673,13 +711,13 @@ fn spawn_window(
     if let Some(st) = &target.status {
         payload.insert("status".into(), json!(st));
     }
-    let reply = wm_request(session.port, Value::Object(payload), 8000)?;
+    let reply = wm_request(&session.endpoint()?, Value::Object(payload), 8000)?;
     let frame_seq = state.get("frameSeq").and_then(|v| v.as_u64()).unwrap_or(0);
-    let settled = settle(session.port, frame_seq, "agent", true)?;
+    let settled = settle(&session.endpoint()?, frame_seq, "agent", true)?;
     let windows = settled
         .get("windows")
         .cloned()
-        .unwrap_or_else(|| wm_fetch_state(session.port, 3000).ok().and_then(|s| s.get("windows").cloned()).unwrap_or(json!([])));
+        .unwrap_or_else(|| session.endpoint().and_then(|ep| wm_fetch_state(&ep, 3000)).ok().and_then(|s| s.get("windows").cloned()).unwrap_or(json!([])));
     Ok(json!({ "pid": reply.get("pid"), "windows": windows }))
 }
 
@@ -691,7 +729,7 @@ pub fn spawn_in_wm_session(name: &str, target: &WmTarget) -> Result<Value, Strin
     }
     let mut last = Value::Null;
     for cmd in &cmds {
-        let st = wm_fetch_state(session.port, 3000)?;
+        let st = wm_fetch_state(&session.endpoint()?, 3000)?;
         last = spawn_window(&session, cmd, &st, target)?;
     }
     Ok(last)
@@ -814,6 +852,7 @@ fn spawn_wm_viewer_child(
         return Err("Native viewport requires macOS or Linux Wayland".into());
     };
     let child = Command::new(&bin)
+        .env("AGENT_WM_TOKEN", session.token.clone().unwrap_or_default())
         .args([
             "--host",
             "127.0.0.1",
@@ -828,6 +867,25 @@ fn spawn_wm_viewer_child(
         .spawn()
         .map_err(|e| format!("Failed launching {}: {e}", bin.display()))?;
     Ok((viewer_kind, bin, child))
+}
+
+fn remove_record_files(record_file: &Path) {
+    let _ = fs::remove_file(record_file);
+    let _ = fs::remove_file(record_file.with_extension("token"));
+}
+
+/// Writes the session's bearer token next to its record (mode 0600) for agent-wm to read with
+/// `--token-file`; the token never appears on a command line or in `docker inspect`.
+fn write_token_file(record_file: &Path, rec: &WmSessionRecord) -> Result<Option<PathBuf>, String> {
+    let Some(token) = &rec.token else {
+        return Ok(None);
+    };
+    let path = record_file.with_extension("token");
+    let tmp = path.with_extension(format!("token.{}.tmp", std::process::id()));
+    fs::write(&tmp, token).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &path).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    Ok(Some(path))
 }
 
 fn launch_backend(
@@ -866,6 +924,12 @@ fn launch_backend(
         args.push("--view-host".into());
         args.push("0.0.0.0".into());
     }
+    let token_file = write_token_file(file, rec)?;
+    args.push("--token-file".into());
+    args.push(match (native_bin, &token_file) {
+        (Some(_), Some(host_path)) => host_path.to_string_lossy().into_owned(),
+        _ => CONTAINER_TOKEN_FILE.into(),
+    });
     let mut child: Option<std::process::Child> = None;
     let res = (|| -> Result<Value, String> {
         if let Some(bin) = native_bin {
@@ -901,6 +965,10 @@ fn launch_backend(
             let cname = rec.container_name.clone().unwrap_or_else(|| "agent-wm".into());
             let mut dargs = vec!["run".into(), "-d".into(), "--rm".into()];
             dargs.extend(build_docker_workspace_mounts(image, project_dir, isolated, no_host_data)?);
+            if let Some(tf) = &token_file {
+                dargs.push("-v".into());
+                dargs.push(format!("{}:{CONTAINER_TOKEN_FILE}:ro", tf.display()));
+            }
             if !no_host_data {
                 if let Some(tz) = host_timezone() {
                     dargs.push("-e".into());
@@ -937,7 +1005,7 @@ fn launch_backend(
                 }
             }
             let rem = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-            match wm_fetch_state(rec.port, rem.clamp(100, 500)) {
+            match wm_fetch_state(&rec.endpoint()?, rem.clamp(100, 500)) {
                 Ok(state) => return Ok(state),
                 Err(e) => {
                     if Instant::now() >= deadline {
@@ -977,11 +1045,11 @@ pub fn start_wm_session(opts: &StartWmOptions) -> Result<Value, String> {
         let existing = load_record(name)?;
         let existing_state = existing
             .as_ref()
-            .and_then(|s| wm_fetch_state(s.port, 3000).ok());
+            .and_then(|s| s.endpoint().and_then(|ep| wm_fetch_state(&ep, 3000)).ok());
         let (session, mut state, reused) = if let (Some(sess), Some(mut st)) = (existing.clone(), existing_state) {
             for cmd in launch_commands(&sess, &opts.target)? {
                 spawn_window(&sess, &cmd, &st, &opts.target)?;
-                st = wm_fetch_state(sess.port, 3000)?;
+                st = wm_fetch_state(&sess.endpoint()?, 3000)?;
             }
             (sess, st, true)
         } else {
@@ -995,7 +1063,7 @@ pub fn start_wm_session(opts: &StartWmOptions) -> Result<Value, String> {
             }
             if let Some(stale) = existing {
                 let _ = remove_backend(&stale);
-                let _ = fs::remove_file(file);
+                remove_record_files(file);
             }
             let port = match opts.port {
                 Some(p) => {
@@ -1022,6 +1090,7 @@ pub fn start_wm_session(opts: &StartWmOptions) -> Result<Value, String> {
                     .is_none()
                     .then(|| format!("agent-wm-{name}-{}-{}", std::process::id(), now_ms())),
                 socket_path: None,
+                token: Some(random_hex_token()?),
                 project_dir: opts.project_dir.as_deref().map(|p| {
                     fs::canonicalize(p)
                         .unwrap_or_else(|_| PathBuf::from(p))
@@ -1035,13 +1104,13 @@ pub fn start_wm_session(opts: &StartWmOptions) -> Result<Value, String> {
                 Ok(mut st) => {
                     for cmd in &cmds {
                         spawn_window(&fresh, cmd, &st, &opts.target)?;
-                        st = wm_fetch_state(port, 3000)?;
+                        st = wm_fetch_state(&fresh.endpoint()?, 3000)?;
                     }
                     (fresh, st, false)
                 }
                 Err(e) => {
                     let _ = remove_backend(&fresh);
-                    let _ = fs::remove_file(file);
+                    remove_record_files(file);
                     return Err(e);
                 }
             }
@@ -1064,10 +1133,12 @@ pub fn stop_wm_session(name: &str) -> Result<Value, String> {
             return Ok(json!({ "stopped": false }));
         };
         if owns_endpoint(&rec) {
-            let _ = wm_request(rec.port, json!({ "op": "shutdown" }), 1500);
+            if let Ok(ep) = rec.endpoint() {
+                let _ = wm_request(&ep, json!({ "op": "shutdown" }), 1500);
+            }
         }
         remove_backend(&rec)?;
-        let _ = fs::remove_file(file);
+        remove_record_files(file);
         Ok(json!({ "stopped": true }))
     })
 }
@@ -1200,7 +1271,7 @@ pub fn act_in_wm_session(
         let ms = payload.get("ms").and_then(|v| v.as_u64()).unwrap_or(180);
         thread::sleep(Duration::from_millis(ms));
     }
-    let state = wm_fetch_state(session.port, 3000)?;
+    let state = wm_fetch_state(&session.endpoint()?, 3000)?;
     if matches!(action, "windows" | "status") {
         record_wm_telemetry(action, true, actor);
         return Ok(state);
@@ -1215,7 +1286,7 @@ pub fn act_in_wm_session(
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("actor".into(), json!(actor));
         }
-        match wm_request(session.port, payload, 8000) {
+        match wm_request(&session.endpoint()?, payload, 8000) {
             Ok(r) => {
                 result = r;
                 record_wm_telemetry(action, true, actor);
@@ -1226,13 +1297,13 @@ pub fn act_in_wm_session(
             }
         }
         if action != "clipboard-get" {
-            let _ = settle(session.port, frame_seq, actor, action != "clipboard-set");
+            let _ = settle(&session.endpoint()?, frame_seq, actor, action != "clipboard-set");
         }
     } else {
         record_wm_telemetry(action, true, actor);
     }
     if let Some(p) = out_path {
-        let png = wm_fetch_png(session.port, 5000)?;
+        let png = wm_fetch_png(&session.endpoint()?, 5000)?;
         fs::write(p, png).map_err(|e| format!("Failed writing {p}: {e}"))?;
         if let Some(obj) = result.as_object_mut() {
             obj.insert("path".into(), json!(p));
@@ -1302,7 +1373,7 @@ pub fn open_agent_harness_workspace(
     if isolated {
         let _ = stop_wm_session(name);
     } else if let Ok(Some(existing)) = load_record(name) {
-        if let Ok(st) = wm_fetch_state(existing.port, 3000) {
+        if let Ok(st) = existing.endpoint().and_then(|ep| wm_fetch_state(&ep, 3000)) {
             if is_workspace_stale(&existing, &st, &abs_proj, &image) {
                 let _ = stop_wm_session(name);
             }
@@ -1322,14 +1393,14 @@ pub fn open_agent_harness_workspace(
             target: WmTarget::default(),
         },
     )?;
-    let sess_port = started.get("port").and_then(|v| v.as_u64()).unwrap_or(8088) as u16;
     let has_toolbar = started
         .pointer("/state/toolbar")
         .and_then(|v| v.as_array())
         .is_some_and(|a| !a.is_empty());
     if !has_toolbar {
-        let _ = wm_request(sess_port, json!({ "op": "set_dashboard_url", "url": "native" }), 8000);
-        if let Ok(st) = wm_fetch_state(sess_port, 3000) {
+        let ep = required_record(name)?.endpoint()?;
+        let _ = wm_request(&ep, json!({ "op": "set_dashboard_url", "url": "native" }), 8000);
+        if let Ok(st) = wm_fetch_state(&ep, 3000) {
             if let Some(obj) = started.as_object_mut() {
                 obj.insert("state".into(), st);
             }

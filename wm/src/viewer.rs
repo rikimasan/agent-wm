@@ -62,17 +62,24 @@ pub(crate) struct Snapshot {
 pub(crate) struct Shared {
     pub(crate) snapshot: Mutex<Snapshot>,
     pub(crate) changed: Condvar,
+    /// When set, every HTTP request must carry `Authorization: Bearer <token>`.
+    pub(crate) token: Option<String>,
 }
 
 pub(crate) struct Viewer(Arc<Shared>);
 
 impl Viewer {
-    pub(crate) fn start(host: IpAddr, port: u16, rpc_tx: rpc::Sender) -> io::Result<Option<Self>> {
+    pub(crate) fn start(
+        host: IpAddr,
+        port: u16,
+        token: Option<String>,
+        rpc_tx: rpc::Sender,
+    ) -> io::Result<Option<Self>> {
         if port == 0 {
             return Ok(None);
         }
         let listener = TcpListener::bind((host, port))?;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { token, ..Shared::default() });
         let viewer = Self(shared.clone());
         thread::Builder::new().name("agent-wm-viewer".into()).spawn(move || {
             for stream in listener.incoming() {
@@ -143,6 +150,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
         let (mut request, mut header) = (String::new(), String::new());
         let (mut length, mut host, mut origin, mut conn_header) =
             (None, String::new(), String::new(), String::new());
+        let mut authorization = String::new();
         let mut valid = true;
         let mut headers = (&mut reader).take(16 * 1024);
         match headers.read_line(&mut request) {
@@ -172,6 +180,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
                 "host" => host = value.trim().into(),
                 "origin" => origin = value.trim().into(),
                 "connection" => conn_header = value.trim().to_ascii_lowercase(),
+                "authorization" => authorization = value.trim().into(),
                 _ => {}
             }
         }
@@ -189,6 +198,17 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
         let keep_alive = conn_header == "keep-alive";
         if !valid {
             return bad_request(&mut stream, "invalid HTTP headers", false);
+        }
+        if let Some(token) = &shared.token {
+            let presented = authorization.strip_prefix("Bearer ").unwrap_or("");
+            if !constant_time_eq(presented.as_bytes(), token.as_bytes()) {
+                return respond_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &rpc::failure(Value::Null, "missing or wrong bearer token"),
+                    false,
+                );
+            }
         }
         match (method, path) {
             (Some("GET"), Some("/frame.png")) => {
@@ -342,6 +362,12 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
     }
 }
 
+/// Compares without stopping at the first differing byte, so response timing doesn't reveal
+/// how much of a guessed token was right.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn bad_request(stream: &mut TcpStream, message: &str, keep_alive: bool) -> io::Result<()> {
     respond_json(stream, "400 Bad Request", &rpc::failure(Value::Null, message), keep_alive)
 }
@@ -393,6 +419,34 @@ mod tests {
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(head.contains("Content-Type: application/json"));
         (head.lines().next().unwrap().into(), serde_json::from_str(body).unwrap())
+    }
+
+    /// Sends `GET /state.json` with an optional Authorization header to a token-protected
+    /// handler and returns the status line.
+    fn get_state_with(auth: Option<&str>) -> String {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (tx, _rx) = channel::channel();
+        let handler = thread::spawn(move || {
+            let shared = Shared { token: Some("s3cret".into()), ..Shared::default() };
+            serve(listener.accept().unwrap().0, &shared, &tx).unwrap();
+        });
+        let auth = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
+        write!(client, "GET /state.json HTTP/1.1\r\n{auth}\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        handler.join().unwrap();
+        response.lines().next().unwrap().to_string()
+    }
+
+    #[test]
+    fn token_protected_endpoints_reject_missing_or_wrong_tokens() {
+        assert!(get_state_with(None).contains("401"));
+        assert!(get_state_with(Some("Bearer wrong!")).contains("401"));
+        assert!(get_state_with(Some("s3cret")).contains("401"), "scheme is required");
+        assert!(get_state_with(Some("Bearer s3cret")).contains("200"));
+        assert!(constant_time_eq(b"abc", b"abc") && !constant_time_eq(b"abc", b"abd") && !constant_time_eq(b"ab", b"abc"));
     }
 
     #[test]

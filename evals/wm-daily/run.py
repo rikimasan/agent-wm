@@ -75,6 +75,7 @@ def main():
             "trace": (d.get("trace") or {}).get("flamegraphPath"),
         })
         print(json.dumps(rows[-1]), flush=True)
+    sh([AH, "wm", "down", "--name", "default"])  # the last workflow's agent-wm
     out_dir = os.path.join(ROOT, "evals", "results", "wm-daily")
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{a.runtime}.json")

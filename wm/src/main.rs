@@ -42,7 +42,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage: agent-wm --socket <path> [--size <WxH>] [--wayland-socket <name>]\n\
                      \x20              [--view-port <port>] [--view-host <ip>] [--layout <tile|stack>]\n\
-                     \x20              [--spawn <cmd>]... [--workspace] [--exit-on-last-window]";
+                     \x20              [--spawn <cmd>]... [--workspace] [--exit-on-last-window]\n\
+                     \x20              [--token-file <path>]   (HTTP clients must send `Authorization: Bearer <token>`)";
 
 struct Options {
     socket: PathBuf,
@@ -54,6 +55,7 @@ struct Options {
     spawn: Vec<String>,
     workspace: bool,
     exit_on_last_window: bool,
+    token: Option<String>,
 }
 
 impl Options {
@@ -68,6 +70,7 @@ impl Options {
         let mut spawn = Vec::new();
         let mut workspace = false;
         let mut exit_on_last_window = false;
+        let mut token = None;
         while let Some(flag) = args.next() {
             let mut value = || {
                 args.next()
@@ -103,6 +106,17 @@ impl Options {
                 "--spawn" => spawn.push(value()?),
                 "--workspace" => workspace = true,
                 "--exit-on-last-window" => exit_on_last_window = true,
+                "--token-file" => {
+                    let path = value()?;
+                    let t = fs::read_to_string(&path)
+                        .map_err(|e| format!("--token-file {path}: {e}"))?
+                        .trim()
+                        .to_string();
+                    if t.is_empty() {
+                        return Err(format!("--token-file {path} is empty").into());
+                    }
+                    token = Some(t);
+                }
                 _ => return Err(format!("unknown option {flag}").into()),
             }
         }
@@ -120,6 +134,7 @@ impl Options {
             spawn,
             workspace,
             exit_on_last_window,
+            token,
         }))
     }
 }
@@ -200,7 +215,7 @@ fn run(options: Options) -> Result<()> {
         }
     })?;
     let rpc_tx = rpc::register(&handle, listener)?;
-    let viewer = viewer::Viewer::start(options.view_host, options.view_port, rpc_tx)?;
+    let viewer = viewer::Viewer::start(options.view_host, options.view_port, options.token.clone(), rpc_tx)?;
 
     let mut runtime = Runtime {
         state: State::new(

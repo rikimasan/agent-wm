@@ -25,15 +25,16 @@ use std::{
 use harness_core::{
     fleet::BlindTraceRecord,
     harness_home, home_dir,
-    http_client::{http_get_bytes, http_get_json, http_post_json, send_wm_rpc},
-    models::probe_runtimes,
+    http_client::send_wm_rpc,
     now_ms,
     profile::{
         profile_session_unified_with_extra, render_profile_html, BreakdownMs, TokenBreakdown,
         UnifiedProfile,
     },
     spans::{AppSpan, TokenUsage},
-    wm_client::{build_surface_launch_cmd, parse_action, rewrite_url_for_docker},
+    agent_homes::{credentials_dir, CONTAINER_CREDENTIALS},
+    random_hex_token,
+    wm_client::{build_surface_launch_cmd, default_image, parse_action, rewrite_url_for_docker, WmEndpoint},
 };
 use serde_json::{json, Value};
 
@@ -76,6 +77,18 @@ fn detect_caller_runtime() -> Option<String> {
     None
 }
 
+/// Whether `rt` can run as a blind actor here: a supported runtime with a credential its
+/// container can use (not merely a login on the host).
+fn actor_ready(rt: &str) -> bool {
+    match rt {
+        "codex" => home_dir().join(".codex/auth.json").is_file() || credential_mount("OPENAI_API_KEY").is_some(),
+        "claude" => credential_mount("CLAUDE_CODE_OAUTH_TOKEN").is_some() || credential_mount("ANTHROPIC_API_KEY").is_some(),
+        _ => false,
+    }
+}
+
+/// Picks the actor: an explicit `--runtime`, else one inferred from `--model`, else a
+/// different model family from the caller (a fresh perspective), among `ACTOR_RUNTIMES`.
 fn select_consumer_runtime(
     requested_rt: Option<&str>,
     requested_model: Option<&str>,
@@ -90,49 +103,22 @@ fn select_consumer_runtime(
         };
         return (rt.to_string(), m, caller, "explicit");
     }
-    let probed = probe_runtimes();
-    let is_ready = |id: &str| probed.iter().any(|r| r.id == id && r.ready);
     if !req_model.is_empty() {
         let lower = req_model.to_ascii_lowercase();
-        let rt = if (lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4"))
-            && is_ready("codex")
-        {
+        let rt = if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4") {
             "codex"
         } else {
-            "agy"
+            "claude"
         };
         return (rt.into(), req_model.into(), caller, "explicit-model");
     }
-    let pick = |cands: &[(&str, &str)], fallback: (&str, &str), reason: &'static str| {
-        for &(rt, m) in cands {
-            if is_ready(rt) {
-                return (rt.to_string(), m.to_string(), caller.clone(), reason);
-            }
-        }
-        (fallback.0.to_string(), fallback.1.to_string(), caller.clone(), "auto-default")
+    let order: [&str; 2] = match caller.as_deref() {
+        Some("codex") => ["claude", "codex"],
+        _ => ["codex", "claude"],
     };
-    match caller.as_deref() {
-        Some("agy" | "gemini") => pick(
-            &[("codex", "gpt-6.1-terra"), ("agy", "claude-sonnet-5-5-low"), ("claude", "")],
-            ("agy", "gemini-4-hydrogen-low"),
-            "auto-cross-family",
-        ),
-        Some("codex") => pick(
-            &[("agy", "gemini-4-hydrogen-low"), ("claude", "")],
-            ("codex", "gpt-6.1-terra"),
-            "auto-cross-family",
-        ),
-        Some("claude") => pick(
-            &[("codex", "gpt-6.1-terra"), ("agy", "gemini-4-hydrogen-low")],
-            ("claude", ""),
-            "auto-cross-family",
-        ),
-        _ => pick(
-            &[("agy", "gemini-4-hydrogen-low"), ("codex", "gpt-6.1-terra"), ("claude", "")],
-            ("agy", "gemini-4-hydrogen-low"),
-            "auto-default",
-        ),
-    }
+    let reason = if caller.is_some() { "auto-cross-family" } else { "auto-default" };
+    let rt = order.into_iter().find(|rt| actor_ready(rt)).unwrap_or(order[0]);
+    (rt.to_string(), default_consumer_model(rt).to_string(), caller, reason)
 }
 
 fn print_help() {
@@ -159,7 +145,7 @@ Not for:
   Diagnose UX from the recorded reasoning trace, token burn, retries, and flamechart.
 
 Options:
-  --runtime <id>        Agent CLI runtime: agy, claude, codex, pi, gemini, opencode (default: auto cross-family)
+  --runtime <id>        Actor runtime: codex or claude, run in its own container (default: the other family from the caller)
   --model <name>        Model ID (default: auto-selected for consumer runtime)
   --timeout <sec>       Max wall-clock seconds (default: 180)
   --viewport <WxH>      Viewport for surface mode (default: 1280x800)
@@ -177,10 +163,6 @@ Exit codes:
   1 = harness crash, timeout, or --verify-cmd failure
   2 = invalid arguments or retired mode"#
     );
-}
-
-fn quote_sh(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 const COPY_SKIP: [&str; 7] = [".git", "node_modules", "target", "dist", ".venv", "__pycache__", ".next"];
@@ -355,15 +337,6 @@ fn render_surface_file_html(file_path: &Path) -> Result<String, String> {
     ))
 }
 
-/// 128-bit hex token from the OS CSPRNG, so the served URL can't be guessed.
-fn random_token() -> Result<String, String> {
-    let mut buf = [0u8; 16];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .map_err(|e| format!("Failed reading /dev/urandom: {e}"))?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 struct FileServer {
     url: String,
     stop: Arc<AtomicBool>,
@@ -375,7 +348,7 @@ impl FileServer {
             .map_err(|e| format!("Cannot open {}: {e}", file_path.display()))?;
         let dir = abs.parent().unwrap_or(Path::new("/")).to_path_buf();
         let html = render_surface_file_html(&abs)?;
-        let token = random_token()?;
+        let token = random_hex_token()?;
         let prefix = format!("/{token}/");
         // Loopback only. The WM container reaches it as host.docker.internal, the same way it
         // reaches a `--url http://127.0.0.1:...` dev server (Docker Desktop forwards host loopback).
@@ -493,12 +466,19 @@ fn scale_action_coords(p: &mut Value, scale_x: f64, scale_y: f64) {
     }
 }
 
+/// Folder (inside the actor's workspace) where `wm-act` and the relay exchange files:
+/// `req-<id>.json` from the actor, `res-<id>.json` back. One pair per action, so actions never
+/// share a slot or need a lock.
+const RELAY_DIR: &str = ".relay";
+/// Longest `wait` an actor may request; longer waits are clamped.
+const MAX_WAIT_MS: u64 = 10_000;
+
 fn run_wm_act_client(args: &[String]) -> ! {
     if args.len() < 2 {
         eprintln!("Usage: blind-check wm-act <iso-dir> <action> [args...]\n{WM_ACT_USAGE}");
         process::exit(2);
     }
-    let iso_dir = PathBuf::from(&args[0]);
+    let relay = PathBuf::from(&args[0]).join(RELAY_DIR);
     let op = &args[1];
     let rest = &args[2..];
     if !ACTOR_OPS.contains(&op.as_str()) {
@@ -512,62 +492,195 @@ fn run_wm_act_client(args: &[String]) -> ! {
             process::exit(2);
         }
     };
-    let id = format!("act-{}-{}", std::process::id(), now_ms());
+    // Sortable id: the relay handles requests in the order they were made.
+    let id = format!("{:020}-{}", now_ms(), std::process::id());
     let mut req = action;
     if let Some(obj) = req.as_object_mut() {
         obj.insert("id".into(), json!(id));
         obj.insert("rawOp".into(), json!(op));
     }
-    let cmd_file = iso_dir.join("cmd.json");
-    let res_file = iso_dir.join("res.json");
-    let lock_file = iso_dir.join(".wm-act.lock");
-    if fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_file)
-        .is_err()
-    {
-        eprintln!("Another wm-act is in progress; retry after it finishes");
+    let _ = fs::create_dir_all(&relay);
+    let req_file = relay.join(format!("req-{id}.json"));
+    let res_file = relay.join(format!("res-{id}.json"));
+    let tmp = relay.join(format!(".req-{id}.tmp"));
+    if fs::write(&tmp, req.to_string()).and_then(|_| fs::rename(&tmp, &req_file)).is_err() {
+        eprintln!("Could not reach the surface driver ({})", relay.display());
         process::exit(1);
     }
-    let tmp_cmd = iso_dir.join("cmd.json.tmp");
-    let _ = fs::write(&tmp_cmd, req.to_string());
-    let _ = fs::rename(&tmp_cmd, &cmd_file);
-    let wait_ms = req.get("ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    let wait_ms = req.get("ms").and_then(|v| v.as_u64()).unwrap_or(0).min(MAX_WAIT_MS);
     let deadline = Instant::now() + Duration::from_millis(60_000 + wait_ms);
-    let mut exit_code = 1;
     loop {
         if let Ok(raw) = fs::read_to_string(&res_file) {
             if let Ok(reply) = serde_json::from_str::<Value>(&raw) {
-                if reply.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
-                    let _ = fs::remove_file(&res_file);
-                    println!("{}", reply);
-                    exit_code = if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) { 0 } else { 1 };
-                    break;
-                }
+                let _ = fs::remove_file(&res_file);
+                println!("{reply}");
+                process::exit(if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) { 0 } else { 1 });
             }
         }
         if Instant::now() >= deadline {
+            let _ = fs::remove_file(&req_file);
             eprintln!("Timed out waiting for surface driver");
-            break;
+            process::exit(1);
         }
         thread::sleep(Duration::from_millis(30));
     }
-    let _ = fs::remove_file(&lock_file);
-    process::exit(exit_code);
 }
 
-fn write_wm_act_wrapper(bin_dir: &Path, iso_dir: &Path) -> Result<(), String> {
-    let self_exe = env::current_exe().map_err(|e| e.to_string())?;
-    let script = format!(
-        "#!/usr/bin/env sh\nexec {} wm-act {} \"$@\"\n",
-        quote_sh(&self_exe.to_string_lossy()),
-        quote_sh(&iso_dir.to_string_lossy()),
-    );
+/// Rebuilds an actor request from only the fields its action may carry. The actor can write
+/// any JSON into the relay folder (it has a shell), so this, not `wm-act`, is the boundary:
+/// no `windowId`, `cmd`, `actor` or other compositor fields ever reach agent-wm.
+fn sanitize_actor_request(req: &Value) -> Result<Value, String> {
+    let raw_op = req.get("rawOp").and_then(|v| v.as_str()).unwrap_or("");
+    let (op, fields): (&str, &[&str]) = match raw_op {
+        "look" => ("look", &[]),
+        "click" | "double-click" | "right-click" => ("click", &["x", "y", "count", "button", "modifiers"]),
+        "move" => ("move", &["x", "y"]),
+        "drag" => ("drag", &["x1", "y1", "x2", "y2", "button", "modifiers"]),
+        "scroll" => ("scroll", &["x", "y", "dx", "dy"]),
+        "type" => ("type", &["text", "submit"]),
+        "key" => ("key", &["key"]),
+        "wait" => ("wait", &["ms"]),
+        other => return Err(format!("action {other:?} is not available")),
+    };
+    if req.get("op").and_then(|v| v.as_str()) != Some(op) {
+        return Err(format!("malformed {raw_op} request"));
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("op".into(), json!(op));
+    for &f in fields {
+        let Some(v) = req.get(f) else { continue };
+        let ok = match f {
+            "x" | "y" | "x1" | "y1" | "x2" | "y2" | "dx" | "dy" => v.as_f64().is_some_and(f64::is_finite),
+            "count" => v.as_u64().is_some_and(|n| (1..=3).contains(&n)),
+            "ms" => v.as_u64().is_some(),
+            "button" => matches!(v.as_str(), Some("left" | "right" | "middle")),
+            "submit" => v.is_boolean(),
+            "text" | "key" => v.as_str().is_some_and(|t| t.len() <= 4096),
+            "modifiers" => v.as_array().is_some_and(|a| {
+                a.iter().all(|m| matches!(m.as_str(), Some("ctrl" | "control" | "shift" | "alt" | "super" | "meta")))
+            }),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("invalid {f} for {raw_op}"));
+        }
+        let v = if f == "ms" { json!(v.as_u64().unwrap_or(0).min(MAX_WAIT_MS)) } else { v.clone() };
+        out.insert(f.into(), v);
+    }
+    Ok(Value::Object(out))
+}
+
+/// The actor's `wm-act` command. It runs inside the actor's container, where the workspace is
+/// mounted at `/workspace` and the image ships the same `blind-check` binary.
+fn write_wm_act_wrapper(bin_dir: &Path) -> Result<(), String> {
+    let script = format!("#!/bin/sh\nexec /usr/local/bin/blind-check wm-act {ACTOR_WORKSPACE} \"$@\"\n");
     let dst = bin_dir.join("wm-act");
     fs::write(&dst, script).map_err(|e| format!("write wm-act: {e}"))?;
-    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).map_err(|e| format!("chmod wm-act: {e}"))?;
     Ok(())
+}
+
+/// Where the trial workspace is mounted in the actor's container.
+const ACTOR_WORKSPACE: &str = "/workspace";
+
+/// Runtimes the blind actor can be. Each runs in its own container from the environment image,
+/// so it sees only its workspace, a private config home and the one credential it needs.
+const ACTOR_RUNTIMES: [&str; 2] = ["codex", "claude"];
+
+/// The actor's private config home on the host and where it is mounted in the container,
+/// plus any credential files it needs (`-v` arguments).
+struct ActorHome {
+    dir: PathBuf,
+    mount_at: &'static str,
+    credential_mounts: Vec<String>,
+}
+
+fn credential_mount(name: &str) -> Option<String> {
+    let f = credentials_dir().join(name);
+    fs::metadata(&f)
+        .is_ok_and(|m| m.len() > 0)
+        .then(|| format!("{}:{CONTAINER_CREDENTIALS}/{name}:ro", f.display()))
+}
+
+fn actor_credential_hint(runtime: &str) -> String {
+    match runtime {
+        "codex" => "The Codex actor needs a Codex login (~/.codex/auth.json): run `codex login`".into(),
+        _ => format!(
+            "The Claude actor needs {}/CLAUDE_CODE_OAUTH_TOKEN (create it with `claude setup-token`) or ANTHROPIC_API_KEY",
+            credentials_dir().display()
+        ),
+    }
+}
+
+fn prepare_actor_home(runtime: &str) -> Result<ActorHome, String> {
+    match runtime {
+        "codex" => {
+            let dir = isolated_codex_home().ok_or("Could not create the Codex actor's home")?;
+            if !dir.join("auth.json").is_file() && credential_mount("OPENAI_API_KEY").is_none() {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(actor_credential_hint("codex"));
+            }
+            let credential_mounts = credential_mount("OPENAI_API_KEY").into_iter().collect();
+            Ok(ActorHome { dir, mount_at: "/home/agent/.codex", credential_mounts })
+        }
+        "claude" => {
+            let credential_mounts: Vec<String> = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
+                .iter()
+                .filter_map(|n| credential_mount(n))
+                .collect();
+            if credential_mounts.is_empty() {
+                return Err(actor_credential_hint("claude"));
+            }
+            let dir = env::temp_dir().join(format!("bc-claude-home-{}-{}", process::id(), now_ms()));
+            fs::create_dir_all(&dir).map_err(|e| format!("Could not create the Claude actor's home: {e}"))?;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            Ok(ActorHome { dir, mount_at: "/home/agent/.claude", credential_mounts })
+        }
+        other => Err(format!(
+            "blind-check actors run as {} in a container; {other} is not supported as an actor yet",
+            ACTOR_RUNTIMES.join(" or ")
+        )),
+    }
+}
+
+/// `docker run` arguments for the actor. Nothing from the host is mounted except the trial
+/// workspace, the actor's private home and its credential files; the environment is exactly
+/// what is listed here plus the image's own.
+fn actor_docker_args(name: &str, iso_dir: &Path, home: &ActorHome, mode: &str, bin: &str, args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![
+        "run".into(),
+        "--rm".into(),
+        "--name".into(),
+        name.into(),
+        "--add-host".into(),
+        "host.docker.internal:host-gateway".into(),
+        "-v".into(),
+        format!("{}:{ACTOR_WORKSPACE}", iso_dir.display()),
+        "-w".into(),
+        ACTOR_WORKSPACE.into(),
+        "-v".into(),
+        format!("{}:{}", home.dir.display(), home.mount_at),
+        // The actor's only tool (`wm-act`), mounted where the image's ~/.profile puts shared
+        // tools on PATH: agents run commands in login shells, and Debian's /etc/profile resets
+        // any PATH passed in with -e.
+        "-v".into(),
+        format!("{}:/home/agent/.agent-harness/shared-tools/bin:ro", iso_dir.join("bin").display()),
+    ];
+    for m in &home.credential_mounts {
+        out.push("-v".into());
+        out.push(m.clone());
+    }
+    for e in [
+        format!("AGENT_HARNESS_ROLE=blind-check ({mode})"),
+        "AGENT_HARNESS_SESSION_KIND=verifier".into(),
+    ] {
+        out.push("-e".into());
+        out.push(e);
+    }
+    out.push(default_image());
+    out.push(bin.into());
+    out.extend(args.iter().cloned());
+    out
 }
 
 struct SurfaceDriver {
@@ -578,6 +691,10 @@ struct SurfaceDriver {
     spans: Arc<Mutex<Vec<AppSpan>>>,
     container_name: Option<String>,
     runtime_dir: Option<PathBuf>,
+    /// A natively launched agent-wm (`AGENT_WM_BIN`), killed when the trial ends.
+    native_child: Option<process::Child>,
+    /// Holds the trial agent-wm's token file; removed when the trial ends.
+    token_dir: Option<PathBuf>,
     _file_server: Option<FileServer>,
     /// Every frame the actor was shown (`000.png` = Screen 0, then one per action), kept outside
     /// the actor's workspace and moved next to the trace so the journey can be reviewed.
@@ -595,23 +712,40 @@ fn spawn_surface_action_relay(
     action_log: Arc<Mutex<Vec<Value>>>,
     spans: Arc<Mutex<Vec<AppSpan>>>,
     iso_dir: PathBuf,
-    base: String,
+    ep: WmEndpoint,
     force_human_actor: bool,
     initial_screen_size: (u32, u32),
     frames_dir: PathBuf,
 ) {
+    let relay = iso_dir.join(RELAY_DIR);
+    let _ = fs::create_dir_all(&relay);
     thread::spawn(move || {
-        let cmd_file = iso_dir.join("cmd.json");
-        let res_file = iso_dir.join("res.json");
         let cap = iso_dir.join("screen.png");
         let mut seq = 0u64;
         let mut screen_size = initial_screen_size;
         while !stop.load(Ordering::Relaxed) {
-            if let Ok(raw) = fs::read_to_string(&cmd_file) {
-                let _ = fs::remove_file(&cmd_file);
-                let req: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                let id = req.get("id").cloned().unwrap_or(Value::Null);
-                let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("act").to_string();
+            // Requests in the order they were made (ids start with a zero-padded timestamp).
+            let mut pending: Vec<(String, PathBuf)> = fs::read_dir(&relay)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            let id = name.strip_prefix("req-")?.strip_suffix(".json")?.to_string();
+                            Some((id, e.path()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            pending.sort();
+            for (req_id, req_path) in pending {
+                let raw = fs::read_to_string(&req_path).unwrap_or_default();
+                let _ = fs::remove_file(&req_path);
+                let res_file = relay.join(format!("res-{req_id}.json"));
+                let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                let sanitized = sanitize_actor_request(&parsed);
+                let req = sanitized.clone().unwrap_or_else(|_| parsed.clone());
+                let op = parsed.get("rawOp").and_then(|v| v.as_str()).unwrap_or("act").to_string();
                 let req_detail: String = req.to_string().chars().take(1200).collect();
                 action_log.lock().unwrap().push(req.clone());
 
@@ -640,15 +774,12 @@ fn spawn_surface_action_relay(
                 };
 
                 let reply = (|| -> Result<Value, String> {
-                    if op == "windows" {
-                        let st = http_get_json(&format!("{base}/state.json"), 8000)?;
-                        return Ok(json!({ "ok": true, "windows": st.get("windows").cloned().unwrap_or(json!([])) }));
-                    }
+                    sanitized?;
                     if op == "wait" {
                         let ms = req.get("ms").and_then(|v| v.as_u64()).unwrap_or(180);
                         thread::sleep(Duration::from_millis(ms));
                     } else if op != "look" {
-                        let st = http_get_json(&format!("{base}/state.json"), 8000)?;
+                        let st = ep.get_json("/state.json", 8000)?;
                         let frame_seq = st.get("frameSeq").and_then(|v| v.as_u64()).unwrap_or(0);
                         let wm_w = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                         let wm_h = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -671,7 +802,7 @@ fn spawn_surface_action_relay(
                         let d_t0 = Instant::now();
                         // agent-wm reports action failures as HTTP 200 + {"ok":false,"error":...}; surface
                         // them to the actor and the trace instead of reporting success.
-                        let act_res = http_post_json(&format!("{base}/act"), &p, 12_000).and_then(|v| {
+                        let act_res = ep.post_json("/act", &p, 12_000).and_then(|v| {
                             if v.get("ok").and_then(|o| o.as_bool()) == Some(false) {
                                 Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("action failed").to_string())
                             } else {
@@ -683,7 +814,7 @@ fn spawn_surface_action_relay(
                             if force_human_actor {
                                 enter_req.as_object_mut().unwrap().insert("actor".into(), json!("human"));
                             }
-                            let _ = http_post_json(&format!("{base}/act"), &enter_req, 8000);
+                            let _ = ep.post_json("/act", &enter_req, 8000);
                         }
                         push_sub(
                             &format!("wm:act:{op}"),
@@ -703,7 +834,7 @@ fn spawn_surface_action_relay(
                         } else {
                             json!({ "op": "wait_settle", "afterSeq": frame_seq, "requireChange": true, "quietMs": 180, "timeoutMs": 1500 })
                         };
-                        let settle_res = http_post_json(&format!("{base}/act"), &settle_req, 8000);
+                        let settle_res = ep.post_json("/act", &settle_req, 8000);
                         let settle_detail = settle_res
                             .as_ref()
                             .map(|v| format!("changed={} settled={}", v["changed"], v["settled"]))
@@ -719,10 +850,7 @@ fn spawn_surface_action_relay(
                     }
                     let c_start = now_ms();
                     let c_t0 = Instant::now();
-                    let png = http_get_bytes(
-                        &format!("{base}/frame.png?max_w={SURFACE_FRAME_MAX_W}"),
-                        12_000,
-                    )?;
+                    let png = ep.get_bytes(&format!("/frame.png?max_w={SURFACE_FRAME_MAX_W}"), 12_000)?;
                     if let Some(dim) = png_dimensions(&png) {
                         screen_size = dim;
                     }
@@ -738,7 +866,7 @@ fn spawn_surface_action_relay(
                         c_t0.elapsed().as_millis() as u64,
                         true,
                     );
-                    let st = http_get_json(&format!("{base}/state.json"), 8000).unwrap_or(json!({}));
+                    let st = ep.get_json("/state.json", 8000).unwrap_or(json!({}));
                     Ok(json!({ "ok": true, "screen": "./screen.png", "frameSeq": st.get("frameSeq").cloned().unwrap_or(json!(0)) }))
                 })();
 
@@ -773,7 +901,7 @@ fn spawn_surface_action_relay(
                 if let Some(o) = out.as_object_mut() {
                     o.insert("id".into(), id);
                 }
-                let tmp = iso_dir.join("res.json.tmp");
+                let tmp = relay.join(format!(".res-{req_id}.tmp"));
                 let _ = fs::write(&tmp, out.to_string());
                 let _ = fs::rename(&tmp, &res_file);
             }
@@ -800,11 +928,9 @@ impl SurfaceDriver {
         // Mode A: attach directly to a running agent-wm HTTP endpoint (`--wm http://127.0.0.1:8088`)
         if let Some(base_raw) = wm_url {
             let base = base_raw.trim_end_matches('/').to_string();
+            let ep = WmEndpoint { base: base.clone(), token: token_for_wm_url(&base) };
             let capture_path = iso_dir.join("screen.png");
-            let png = http_get_bytes(
-                &format!("{base}/frame.png?max_w={SURFACE_FRAME_MAX_W}"),
-                12_000,
-            )?;
+            let png = ep.get_bytes(&format!("/frame.png?max_w={SURFACE_FRAME_MAX_W}"), 12_000)?;
             let dim = png_dimensions(&png).unwrap_or((0, 0));
             let frames_dir = frames_dir_for_run();
             let _ = fs::write(frames_dir.join("000.png"), &png);
@@ -814,7 +940,7 @@ impl SurfaceDriver {
                 action_log.clone(),
                 spans.clone(),
                 iso_dir.to_path_buf(),
-                base.clone(),
+                ep,
                 true,
                 dim,
                 frames_dir.clone(),
@@ -828,6 +954,8 @@ impl SurfaceDriver {
                 spans,
                 container_name: None,
                 runtime_dir: None,
+                native_child: None,
+                token_dir: None,
                 _file_server: None,
             });
         }
@@ -864,11 +992,21 @@ impl SurfaceDriver {
                 .port()
         };
 
+        // The trial's agent-wm requires this token; only this process (the relay) knows it.
+        let token = random_hex_token()?;
+        let token_dir = env::temp_dir().join(format!("blind-wm-token-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&token_dir).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(&token_dir, fs::Permissions::from_mode(0o700));
+        let token_file = token_dir.join("token");
+        fs::write(&token_file, &token).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600));
+
+        let mut native_child = None;
         let (backend, cname, rdir, sock_opt) = if let Some(bin) = native_bin {
             let rd = PathBuf::from(format!("/tmp/blind-wm-{}-{}", std::process::id(), now_ms()));
             fs::create_dir_all(&rd).map_err(|e| e.to_string())?;
             let sock = rd.join("wm.sock");
-            let _child = Command::new(&bin)
+            let child = Command::new(&bin)
                 .args([
                     "--socket",
                     &sock.to_string_lossy(),
@@ -876,6 +1014,8 @@ impl SurfaceDriver {
                     viewport,
                     "--view-port",
                     &use_port.to_string(),
+                    "--token-file",
+                    &token_file.to_string_lossy(),
                 ])
                 .env("XDG_RUNTIME_DIR", &rd)
                 .stdin(Stdio::null())
@@ -883,6 +1023,7 @@ impl SurfaceDriver {
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| format!("spawn {bin}: {e}"))?;
+            native_child = Some(child);
             ("native".to_string(), None, Some(rd), Some(sock))
         } else {
             let cname = format!("blind-wm-{}-{}", std::process::id(), now_ms());
@@ -898,6 +1039,8 @@ impl SurfaceDriver {
                     "host.docker.internal:host-gateway",
                     "-p",
                     &format!("127.0.0.1:{use_port}:{use_port}"),
+                    "-v",
+                    &format!("{}:/run/agent-wm/token:ro", token_file.display()),
                     &image,
                     "agent-wm",
                     "--socket",
@@ -908,6 +1051,8 @@ impl SurfaceDriver {
                     &use_port.to_string(),
                     "--view-host",
                     "0.0.0.0",
+                    "--token-file",
+                    "/run/agent-wm/token",
                 ])
                 .output()
                 .map_err(|e| format!("docker run: {e}"))?;
@@ -921,9 +1066,10 @@ impl SurfaceDriver {
         };
 
         let base = format!("http://127.0.0.1:{use_port}");
+        let ep = WmEndpoint { base: base.clone(), token: Some(token) };
         let deadline = Instant::now() + Duration::from_secs(12);
         let init_state = loop {
-            if let Ok(st) = http_get_json(&format!("{base}/state.json"), 500) {
+            if let Ok(st) = ep.get_json("/state.json", 500) {
                 break st;
             }
             if Instant::now() >= deadline {
@@ -938,17 +1084,14 @@ impl SurfaceDriver {
         if let Some(sock) = &sock_opt {
             let _ = send_wm_rpc(sock, json!({ "op": "spawn", "cmd": launch_cmd }), 8000)?;
         } else {
-            let _ = http_post_json(&format!("{base}/act"), &json!({ "op": "spawn", "cmd": launch_cmd }), 8000)?;
+            let _ = ep.post_json("/act", &json!({ "op": "spawn", "cmd": launch_cmd }), 8000)?;
         }
-        let _ = http_post_json(
-            &format!("{base}/act"),
+        let _ = ep.post_json(
+            "/act",
             &json!({ "op": "wait_settle", "afterSeq": init_seq, "requireChange": true, "timeoutMs": 8000 }),
             11_000,
         );
-        let png = http_get_bytes(
-            &format!("{base}/frame.png?max_w={SURFACE_FRAME_MAX_W}"),
-            10_000,
-        )?;
+        let png = ep.get_bytes(&format!("/frame.png?max_w={SURFACE_FRAME_MAX_W}"), 10_000)?;
         let dim = png_dimensions(&png).unwrap_or((0, 0));
         let frames_dir = frames_dir_for_run();
         let _ = fs::write(frames_dir.join("000.png"), &png);
@@ -960,7 +1103,7 @@ impl SurfaceDriver {
             action_log.clone(),
             spans.clone(),
             iso_dir.to_path_buf(),
-            base.clone(),
+            ep,
             false,
             dim,
             frames_dir.clone(),
@@ -975,6 +1118,8 @@ impl SurfaceDriver {
             spans,
             container_name: cname,
             runtime_dir: rdir,
+            native_child,
+            token_dir: Some(token_dir),
             _file_server: file_server,
         })
     }
@@ -987,10 +1132,26 @@ impl Drop for SurfaceDriver {
         if let Some(cname) = &self.container_name {
             let _ = Command::new("docker").args(["rm", "-f", cname]).output();
         }
-        if let Some(rd) = &self.runtime_dir {
-            let _ = fs::remove_dir_all(rd);
+        if let Some(child) = &mut self.native_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for d in [&self.runtime_dir, &self.token_dir].into_iter().flatten() {
+            let _ = fs::remove_dir_all(d);
         }
     }
+}
+
+/// Token for attaching to a running workspace (`--wm <url>`): `$AGENT_WM_TOKEN`, else the
+/// recorded session listening on that port.
+fn token_for_wm_url(base: &str) -> Option<String> {
+    if let Ok(t) = env::var("AGENT_WM_TOKEN") {
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    let port: u16 = base.rsplit(':').next()?.trim_end_matches('/').parse().ok()?;
+    harness_core::wm_client::list_records().into_iter().find(|r| r.port == port).and_then(|r| r.token)
 }
 
 fn find_file_containing(dir: &Path, needle: &str, depth: usize) -> Option<PathBuf> {
@@ -1035,33 +1196,17 @@ fn isolated_codex_home() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Move the Claude Code transcript of a blind actor session out of the user's
-/// `~/.claude/projects` (keeps their resume list clean) into `dest` for per-call profiling.
-/// Only touches the project folder Claude derived from this trial's own workspace path.
-fn harvest_claude_transcript(session_id: &str, iso_dir: &Path, dest: &Path) -> bool {
+/// Copy the Claude Code transcript of a blind actor session out of the actor's private home
+/// (`<home>/projects/<project>/<session>.jsonl`) into `dest`.
+fn harvest_claude_transcript(session_id: &str, claude_home: &Path, dest: &Path) -> bool {
     if session_id.is_empty() {
         return false;
     }
-    let cfg = env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".claude"));
-    let Some(ws_name) = iso_dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-        return false;
-    };
-    let Ok(rd) = fs::read_dir(cfg.join("projects")) else { return false };
-    for proj in rd.flatten().map(|e| e.path()) {
-        if !proj.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&ws_name)) {
-            continue;
-        }
-        let src = proj.join(format!("{session_id}.jsonl"));
-        if src.is_file() && fs::copy(&src, dest).is_ok() {
-            let _ = fs::remove_dir_all(&proj);
-            return true;
-        }
-    }
-    false
+    let Ok(rd) = fs::read_dir(claude_home.join("projects")) else { return false };
+    rd.flatten()
+        .map(|e| e.path().join(format!("{session_id}.jsonl")))
+        .find(|p| p.is_file())
+        .is_some_and(|src| fs::copy(&src, dest).is_ok())
 }
 
 /// Move a Codex rollout transcript for `thread_id` out of `$CODEX_HOME/sessions` into `dest`
@@ -1303,6 +1448,13 @@ fn main() {
     if raw_args.first().map(String::as_str) == Some("wm-act") {
         run_wm_act_client(&raw_args[1..]);
     }
+    // Ctrl-C / SIGTERM mark the trial interrupted so its containers are removed before exiting;
+    // a second Ctrl-C exits immediately.
+    let interrupted = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        let _ = signal_hook::flag::register_conditional_shutdown(sig, 130, interrupted.clone());
+        let _ = signal_hook::flag::register(sig, interrupted.clone());
+    }
     if raw_args.is_empty() || raw_args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
         process::exit(0);
@@ -1438,6 +1590,18 @@ fn main() {
         (!requested_rt.is_empty()).then_some(requested_rt.as_str()),
         (!requested_model.is_empty()).then_some(requested_model.as_str()),
     );
+    // Fail before any container starts: unsupported actor runtimes, or one with no credential.
+    if !ACTOR_RUNTIMES.contains(&runtime.as_str()) {
+        eprintln!(
+            "blind-check error: actors run as {} in a container; {runtime} is not supported as an actor yet",
+            ACTOR_RUNTIMES.join(" or ")
+        );
+        process::exit(2);
+    }
+    if !dry_run && !actor_ready(&runtime) {
+        eprintln!("blind-check error: {}", actor_credential_hint(&runtime));
+        process::exit(2);
+    }
 
     if mode == "surface" {
         if files.len() > 1 {
@@ -1498,7 +1662,11 @@ fn main() {
             "Act as a real, zero-context external user trying out the software in `./app` for the first time.\n1. Interact ONLY through the public surface.\n2. Run 3–6 focused commands covering normal usage, boundary inputs, and invalid arguments.\n3. Record only failures you ACTUALLY REPRODUCED with exact `reproCommand` and `observed` output.\n4. Work ONLY inside `./app` and this workspace.\n\n--- BEGIN SURFACE_BRIEF.md ---\n{brief}\n--- END SURFACE_BRIEF.md ---"
         )
     } else {
-        let _ = write_wm_act_wrapper(&bin_dir, &iso_dir);
+        if let Err(e) = write_wm_act_wrapper(&bin_dir) {
+            let _ = fs::remove_dir_all(&iso_dir);
+            eprintln!("blind-check error: {e}");
+            process::exit(1);
+        }
         if !dry_run {
             match SurfaceDriver::start(
                 &iso_dir,
@@ -1563,27 +1731,25 @@ fn main() {
         process::exit(0);
     }
 
+    // The first screen, as the actor sees it inside its container.
     let initial_image = (mode == "surface" && iso_dir.join("screen.png").is_file())
-        .then(|| iso_dir.join("screen.png"));
+        .then(|| PathBuf::from(format!("{ACTOR_WORKSPACE}/screen.png")));
     let (cmd_bin, cmd_args) =
         build_headless_cmd(&runtime, &model, &prompt, initial_image.as_deref());
+    let actor_home = match prepare_actor_home(&runtime) {
+        Ok(h) => h,
+        Err(e) => {
+            drop(driver);
+            let _ = fs::remove_dir_all(&iso_dir);
+            eprintln!("blind-check error: {e}");
+            process::exit(1);
+        }
+    };
+    let actor_name = format!("blind-actor-{}-{}", process::id(), now_ms());
     let t0_ms = now_ms();
     let t0 = Instant::now();
-    let env_path = env::var("PATH").unwrap_or_default();
-    let local_bin = home_dir().join(".local/bin");
-    let full_path = format!("{}:{}:{}", bin_dir.display(), local_bin.display(), env_path);
-
-    let actor_codex_home = (runtime == "codex").then(isolated_codex_home).flatten();
-    let mut actor_cmd = Command::new(&cmd_bin);
-    if let Some(h) = &actor_codex_home {
-        actor_cmd.env("CODEX_HOME", h);
-    }
-    let mut child = match actor_cmd
-        .args(&cmd_args)
-        .current_dir(&iso_dir)
-        .env("PATH", full_path)
-        .env("AGENT_HARNESS_ROLE", format!("blind-check ({mode})"))
-        .env("AGENT_HARNESS_SESSION_KIND", "verifier")
+    let mut child = match Command::new("docker")
+        .args(actor_docker_args(&actor_name, &iso_dir, &actor_home, &mode, &cmd_bin, &cmd_args))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1593,10 +1759,8 @@ fn main() {
         Err(e) => {
             drop(driver);
             let _ = fs::remove_dir_all(&iso_dir);
-            if let Some(h) = &actor_codex_home {
-                let _ = fs::remove_dir_all(h);
-            }
-            eprintln!("blind-check error: failed launching {cmd_bin}: {e}");
+            let _ = fs::remove_dir_all(&actor_home.dir);
+            eprintln!("blind-check error: failed launching the actor container (is Docker running?): {e}");
             process::exit(1);
         }
     };
@@ -1628,10 +1792,20 @@ fn main() {
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(1),
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
+                let interrupt = interrupted.load(Ordering::Relaxed);
+                if interrupt || Instant::now() >= deadline {
+                    // Killing the `docker run` client would leave the container running.
+                    let _ = Command::new("docker").args(["rm", "-f", &actor_name]).output();
                     let _ = child.kill();
                     let _ = child.wait();
+                    if interrupt {
+                        drop(driver);
+                        let _ = fs::remove_dir_all(&iso_dir);
+                        let _ = fs::remove_dir_all(&actor_home.dir);
+                        eprintln!("blind-check: interrupted; actor and workspace containers removed");
+                        process::exit(130);
+                    }
+                    timed_out = true;
                     break 124;
                 }
                 thread::sleep(Duration::from_millis(50));
@@ -1716,15 +1890,11 @@ fn main() {
         }
     }
     let harvested_rollout = match runtime.as_str() {
-        "codex" => actor_codex_home
-            .as_deref()
-            .is_some_and(|h| harvest_codex_rollout(&session_id, &trace_jsonl, h)),
-        "claude" => harvest_claude_transcript(&session_id, &iso_dir, &trace_jsonl),
+        "codex" => harvest_codex_rollout(&session_id, &trace_jsonl, &actor_home.dir),
+        "claude" => harvest_claude_transcript(&session_id, &actor_home.dir, &trace_jsonl),
         _ => false,
     };
-    if let Some(h) = &actor_codex_home {
-        let _ = fs::remove_dir_all(h);
-    }
+    let _ = fs::remove_dir_all(&actor_home.dir);
     if !harvested_rollout {
         let evs = streamed.lock().unwrap();
         if let Ok(mut f) = fs::File::create(&trace_jsonl) {
@@ -1957,6 +2127,57 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_rejects_anything_but_human_input() {
+        // A hand-written request trying to reach compositor operations.
+        for bad in [
+            json!({ "rawOp": "spawn", "op": "spawn", "cmd": ["sh"] }),
+            json!({ "rawOp": "windows", "op": "windows" }),
+            json!({ "rawOp": "click", "op": "close", "windowId": 1 }),
+            json!({ "op": "click", "x": 1, "y": 1 }),
+            json!({ "rawOp": "click", "op": "click", "x": "1", "y": 2 }),
+            json!({ "rawOp": "key", "op": "key", "key": "x".repeat(5000) }),
+            json!({ "rawOp": "click", "op": "click", "x": 1, "y": 1, "modifiers": ["hyper"] }),
+        ] {
+            assert!(sanitize_actor_request(&bad).is_err(), "{bad}");
+        }
+        // Extra fields are dropped, never forwarded.
+        let ok = sanitize_actor_request(&json!({
+            "rawOp": "double-click", "op": "click", "x": 10, "y": 20, "count": 2,
+            "windowId": 3, "actor": "human", "cmd": ["sh"], "id": "abc"
+        }))
+        .unwrap();
+        assert_eq!(ok, json!({ "op": "click", "x": 10, "y": 20, "count": 2 }));
+        // Waits are capped.
+        let wait = sanitize_actor_request(&json!({ "rawOp": "wait", "op": "wait", "ms": 600000 })).unwrap();
+        assert_eq!(wait["ms"], MAX_WAIT_MS);
+    }
+
+    #[test]
+    fn actor_container_gets_only_workspace_home_and_credentials() {
+        let home = ActorHome {
+            dir: PathBuf::from("/tmp/bc-claude-home-1"),
+            mount_at: "/home/agent/.claude",
+            credential_mounts: vec!["/h/creds/CLAUDE_CODE_OAUTH_TOKEN:/run/agent-credentials/CLAUDE_CODE_OAUTH_TOKEN:ro".into()],
+        };
+        let args = actor_docker_args("a1", Path::new("/tmp/ws"), &home, "surface", "claude", &["-p".into(), "go".into()]);
+        let mounts: Vec<&String> = args.windows(2).filter(|w| w[0] == "-v").map(|w| &w[1]).collect();
+        assert_eq!(
+            mounts,
+            vec![
+                "/tmp/ws:/workspace",
+                "/tmp/bc-claude-home-1:/home/agent/.claude",
+                "/tmp/ws/bin:/home/agent/.agent-harness/shared-tools/bin:ro",
+                "/h/creds/CLAUDE_CODE_OAUTH_TOKEN:/run/agent-credentials/CLAUDE_CODE_OAUTH_TOKEN:ro",
+            ]
+        );
+        let envs: Vec<&String> = args.windows(2).filter(|w| w[0] == "-e").map(|w| &w[1]).collect();
+        assert_eq!(envs.len(), 2);
+        assert!(envs.iter().all(|e| !e.contains("KEY") && !e.contains("TOKEN") && !e.starts_with("HOME")));
+        assert!(!args.iter().any(|a| a.contains("docker.sock")));
+        assert_eq!(&args[args.len() - 3..], ["claude", "-p", "go"]);
+    }
 
     #[test]
     fn user_mode_copy_excludes_gitignored_files() {
