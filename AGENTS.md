@@ -1,6 +1,6 @@
 # agent-harness — Repo Development Invariants
 
-Repo-local only (excluded from published `package.json` `files`; keep shipped `src/rules/live-global-agents.md` lean and prose-minimal).
+Repo-local only (excluded from published `package.json` `files`; keep shipped `src/rules/agent-rules.md` lean and prose-minimal).
 
 ## Core Principles
 - **Primitives Over Prose:** Build accurate, composable primitives and predictable environments for models and humans rather than steering with instructions and prose.
@@ -15,7 +15,7 @@ Repo-local only (excluded from published `package.json` `files`; keep shipped `s
 
 ## Environment & Single-Purpose Tool Boundaries
 - **Shipped senses (`bin/`):** General-purpose, single-purpose sensory and verification primitives shipped inside the harness so environments don't limit the model. Every sense is defeasible—keep what helps narrow hypotheses on real tasks, subtract what doesn't.
-- **`~/.workbench`:** Writable self-extension layer inside the harness environment where agents build new cross-project tools; proven general senses graduate into shipped `bin/`.
+- **Shared tools (`~/.agent-harness/shared-tools`):** Writable self-extension layer, on PATH only for agents the harness launches, where agents build new cross-project tools; proven general senses graduate into shipped `bin/`. The harness never writes global agent config.
 - **`blind-check`:** Zero-context behavioral trace recorder only (`surface`, `user`). Emits objective telemetry (reasoning trace, action timeline, tokens needed, retries/errors, workflow flamechart, optional deterministic `--verify-cmd`) — never subjective LLM grades, static code review, or overlapping DOM/schema senses. Keep zero-token senses (`data-probe`, `agent-harness profile`) strictly separate.
 - **`SessionStart`:** Truthful, concise live environment & affordance snapshot (zero prose bloat).
 - **`evals/graduated-scoreboard.ts` (kept in the private development repo):** Living taxonomy of model failure classes (axes)—revise or trim defeasibly as evidence changes.

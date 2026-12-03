@@ -133,7 +133,7 @@ RUN groupadd -g 1000 agent \
     && mkdir -p \
         /home/agent/projects \
         /home/agent/.local/bin \
-        /home/agent/.workbench/bin \
+        /home/agent/.agent-harness/shared-tools/bin \
         /home/agent/.pi/agent \
         /home/agent/.codex \
         /home/agent/.gemini/antigravity-cli \
@@ -149,14 +149,14 @@ RUN groupadd -g 1000 agent \
 
 USER agent
 ENV HOME=/home/agent
-ENV PATH="/home/agent/.local/bin:/home/agent/.workbench/bin:${PATH}"
+ENV PATH="/home/agent/.local/bin:/home/agent/.agent-harness/shared-tools/bin:${PATH}"
 
 # Neutral commit identity so git works for agents; not tied to any person.
 RUN git config --global user.name "agent-wm" \
     && git config --global user.email "agent@localhost" \
     && git config --global init.defaultBranch main \
-    && echo 'export PATH="$HOME/.local/bin:$HOME/.workbench/bin:$PATH"' >> /home/agent/.profile \
-    && echo 'export PATH="$HOME/.local/bin:$HOME/.workbench/bin:$PATH"' >> /home/agent/.bashrc
+    && echo 'export PATH="$HOME/.local/bin:$HOME/.agent-harness/shared-tools/bin:$PATH"' >> /home/agent/.profile \
+    && echo 'export PATH="$HOME/.local/bin:$HOME/.agent-harness/shared-tools/bin:$PATH"' >> /home/agent/.bashrc
 
 # Antigravity CLI (agy) for Linux arm64
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash

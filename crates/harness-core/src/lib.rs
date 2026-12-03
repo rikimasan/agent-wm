@@ -3,7 +3,7 @@ pub mod http_client;
 pub mod models;
 pub mod profile;
 pub mod sessions;
-pub mod setup;
+pub mod status;
 pub mod spans;
 pub mod wm_client;
 
@@ -27,6 +27,17 @@ pub fn harness_home() -> PathBuf {
         }
     }
     home_dir().join(".agent-harness")
+}
+
+/// Tools agents build for reuse across projects. Put on PATH only for agents the harness
+/// launches (never on the user's own shell PATH). `$AGENT_HARNESS_SHARED_TOOLS` overrides.
+pub fn shared_tools_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("AGENT_HARNESS_SHARED_TOOLS") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    harness_home().join("shared-tools")
 }
 
 pub fn now_ms() -> u64 {

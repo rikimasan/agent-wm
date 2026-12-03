@@ -693,7 +693,7 @@ pub fn package_root_from_exe() -> PathBuf {
     if let Ok(exe) = env::current_exe().and_then(fs::canonicalize) {
         // `<root>/target/release/<bin>` -> up 3; `<root>/bin/<bin>` -> up 2
         for anc in exe.ancestors().skip(1).take(4) {
-            if anc.join("src").join("rules").join("live-global-agents.md").is_file()
+            if anc.join("src").join("rules").join("agent-rules.md").is_file()
                 || anc.join("macos").join("App.swift").is_file()
             {
                 return anc.to_path_buf();

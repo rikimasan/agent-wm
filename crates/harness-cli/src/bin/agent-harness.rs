@@ -1,5 +1,5 @@
 //! Native Rust unified CLI for `agent-harness`:
-//!   open | wm | profile | sessions | models | status | init | uninstall
+//!   open | wm | profile | sessions | models | status
 
 use std::{env, fs, path::Path, process};
 
@@ -11,7 +11,7 @@ use harness_core::{
         resolve_session_by_id, to_chrome_trace_json,
     },
     sessions::{discover_live_sessions, LiveSession},
-    setup::{get_harness_status, install_harness, uninstall_harness},
+    status::get_harness_status,
     wm_client::{
         act_in_wm_session, get_wm_status, open_agent_harness_workspace, open_wm_viewer,
         package_root_from_exe, spawn_in_wm_session, start_wm_session, stop_wm_session,
@@ -36,9 +36,7 @@ Primary commands:
                                        Inspect passive live coordinator -> subagent trees (agy/codex/claude/pi)
   agent-harness models [--runtime <id>] [--all] [--live] [--stats] [--json]
                                        Inspect measured model catalogs, context windows, efforts & usage
-  agent-harness status [--json]        Show detected runtimes, defaults, and rule links (read-only)
-  agent-harness init [options]         Opt-in: link global AGENTS.md, native hooks, and ~/.workbench
-  agent-harness uninstall [--dry-run]  Remove symlinks & hooks created by agent-harness init
+  agent-harness status [--json]        Show detected runtimes, the environment image, and the shared tools folder (read-only)
 
 Low-level workspace compositor plumbing:
   agent-harness wm --help              Inspect direct compositor commands (up, open, spawn, act, status, down)
@@ -47,10 +45,7 @@ Not for:
   Structured data profiling (use `data-probe`),
   or zero-context blind user trials (use `blind-check surface|user`).
 
-Init options:
-  --dry-run                    Preview changes without touching any files
-  --runtimes auto|all|a,b      Target runtimes (default: auto-detected)
-  --no-workbench-wrappers      Skip ~/.workbench/bin wrappers"#
+"#
     );
 }
 
@@ -471,7 +466,9 @@ fn main() {
                     "agent-harness ({}, native Rust)",
                     summary["platform"].as_str().unwrap_or("")
                 );
-                println!("Package root: {}\n", summary["packageRoot"].as_str().unwrap_or(""));
+                println!("Package root: {}", summary["packageRoot"].as_str().unwrap_or(""));
+                println!("Environment image: {}", summary["image"].as_str().unwrap_or(""));
+                println!("Shared tools: {}\n", summary["sharedTools"].as_str().unwrap_or(""));
                 println!("Runtimes:");
                 if let Some(arr) = summary["runtimes"].as_array() {
                     for r in arr {
@@ -483,32 +480,12 @@ fn main() {
                         } else {
                             "not installed".into()
                         };
-                        let rules = r["instructionsState"].as_str().unwrap_or("absent");
-                        println!("  - {:9} {} | rules: {}", id, st, rules);
+                        println!("  - {:9} {}", id, st);
                     }
-                }
-                match summary["installProblems"].as_array() {
-                    Some(p) if !p.is_empty() => {
-                        println!("\nInstall problems:");
-                        for x in p {
-                            println!("  ! {}", x.as_str().unwrap_or(""));
-                        }
-                    }
-                    _ => println!("\nInstall: healthy (hooks resolve, workbench wrappers run)"),
                 }
             }
             Ok(())
         }
-        Some("init") => install_harness(
-            &package_root,
-            &get_arg("--runtimes", "auto"),
-            has_flag("--dry-run"),
-            has_flag("--no-workbench-wrappers"),
-        ),
-        Some("uninstall") => uninstall_harness(
-            &get_arg("--runtimes", "auto"),
-            has_flag("--dry-run"),
-        ),
         Some(dir) if !dir.starts_with('-') && Path::new(dir).is_dir() => {
             run_launch_workspace(rest, Some(dir), &package_root)
         }

@@ -41,7 +41,8 @@ describe("Native Rust agent-harness CLI", () => {
 			const status = run(AGENT_HARNESS, ["status", "--json"], { env });
 			assert.equal(status.status, 0, status.stderr);
 			const st = JSON.parse(status.stdout);
-			assert.equal(st.runtime, "native-rust");
+			assert.equal(st.sharedTools, path.join(fakeHome, ".agent-harness", "shared-tools"));
+			assert.match(st.image, /^agent-harness:/);
 			assert.ok(Array.isArray(st.runtimes) && st.runtimes.length === 6);
 
 			const models = run(AGENT_HARNESS, ["models", "--json"], { env });
@@ -89,66 +90,6 @@ describe("Native Rust agent-harness CLI", () => {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
-
-	it("installs and uninstalls hooks/symlinks/workbench idempotently without touching user files", () => {
-		const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ah-init-"));
-		try {
-			fs.mkdirSync(path.join(fakeHome, ".claude"), { recursive: true });
-			fs.writeFileSync(path.join(fakeHome, ".claude", "CLAUDE.md"), "# User managed\n");
-			fs.writeFileSync(
-				path.join(fakeHome, ".claude", "settings.json"),
-				JSON.stringify({ model: "custom", hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo user-hook" }] }] } }),
-			);
-			const env = {
-				...process.env,
-				HOME: fakeHome,
-				AGENT_HARNESS_LIVE_HOME: fakeHome,
-				WORKBENCH_DIR: path.join(fakeHome, ".workbench"),
-			};
-
-			const inst1 = run(AGENT_HARNESS, ["init", "--runtimes", "agy,claude,codex,pi"], { env });
-			assert.equal(inst1.status, 0, inst1.stderr);
-			assert.equal(fs.readFileSync(path.join(fakeHome, ".claude", "CLAUDE.md"), "utf-8"), "# User managed\n");
-			assert.ok(fs.lstatSync(path.join(fakeHome, ".gemini", "config", "AGENTS.md")).isSymbolicLink());
-			assert.ok(fs.existsSync(path.join(fakeHome, ".workbench", "bin", "data-probe")));
-
-			const claudeCfg = JSON.parse(fs.readFileSync(path.join(fakeHome, ".claude", "settings.json"), "utf-8"));
-			assert.equal(claudeCfg.model, "custom");
-			assert.equal(claudeCfg.hooks.SessionStart.length, 2);
-			assert.match(claudeCfg.hooks.SessionStart[1].hooks[0].command, /harness-hook.*session-start --format claude/);
-
-			// Idempotent re-install produces zero duplicates
-			const inst2 = run(AGENT_HARNESS, ["init", "--runtimes", "agy,claude,codex,pi"], { env });
-			assert.equal(inst2.status, 0, inst2.stderr);
-			const claudeCfg2 = JSON.parse(fs.readFileSync(path.join(fakeHome, ".claude", "settings.json"), "utf-8"));
-			assert.equal(claudeCfg2.hooks.SessionStart.length, 2);
-
-			// Uninstall preserves user hook and removes owned ones
-			const uninst = run(AGENT_HARNESS, ["uninstall", "--runtimes", "agy,claude,codex,pi"], { env });
-			assert.equal(uninst.status, 0, uninst.stderr);
-			const claudeAfter = JSON.parse(fs.readFileSync(path.join(fakeHome, ".claude", "settings.json"), "utf-8"));
-			assert.equal(claudeAfter.hooks.SessionStart.length, 1);
-			assert.equal(claudeAfter.hooks.SessionStart[0].hooks[0].command, "echo user-hook");
-			assert.equal(fs.existsSync(path.join(fakeHome, ".gemini", "config", "hooks.json")), false);
-		} finally {
-			fs.rmSync(fakeHome, { recursive: true, force: true });
-		}
-	});
-
-	it("rejects malformed runtime JSON configs atomically before mutating ~/.workbench", () => {
-		const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ah-badjson-"));
-		try {
-			fs.mkdirSync(path.join(fakeHome, ".claude"), { recursive: true });
-			fs.writeFileSync(path.join(fakeHome, ".claude", "settings.json"), "{broken json");
-			const env = { ...process.env, HOME: fakeHome, AGENT_HARNESS_LIVE_HOME: fakeHome, WORKBENCH_DIR: path.join(fakeHome, ".workbench") };
-			const res = run(AGENT_HARNESS, ["init", "--runtimes", "claude"], { env });
-			assert.notEqual(res.status, 0);
-			assert.match(res.stderr, /Malformed JSON/);
-			assert.equal(fs.existsSync(path.join(fakeHome, ".workbench")), false);
-		} finally {
-			fs.rmSync(fakeHome, { recursive: true, force: true });
-		}
-	});
 });
 
 describe("Native Rust harness-hook CLI", () => {
@@ -156,8 +97,8 @@ describe("Native Rust harness-hook CLI", () => {
 		const tmpWb = fs.mkdtempSync(path.join(os.tmpdir(), "ah-hook-"));
 		try {
 			fs.mkdirSync(path.join(tmpWb, "bin"), { recursive: true });
-			fs.writeFileSync(path.join(tmpWb, "README.md"), "# Workbench\n");
-			const env = { ...process.env, WORKBENCH_DIR: tmpWb };
+			fs.writeFileSync(path.join(tmpWb, "README.md"), "# Shared tools\n");
+			const env = { ...process.env, AGENT_HARNESS_SHARED_TOOLS: tmpWb };
 			const convId = `hook-test-${Date.now()}`;
 
 			const agy = run(HARNESS_HOOK, ["session-start"], { input: JSON.stringify({ cwd: REPO }), env });
@@ -168,6 +109,7 @@ describe("Native Rust harness-hook CLI", () => {
 			const claude = run(HARNESS_HOOK, ["session-start", "--format", "claude"], { input: JSON.stringify({ cwd: REPO }), env });
 			assert.equal(claude.status, 0, claude.stderr);
 			assert.equal(JSON.parse(claude.stdout).hookSpecificOutput.hookEventName, "SessionStart");
+			assert.match(JSON.parse(claude.stdout).hookSpecificOutput.additionalContext, /## Shared tools/);
 
 			const codex = run(HARNESS_HOOK, ["session-start", "--format", "codex"], { input: JSON.stringify({ cwd: REPO }), env });
 			assert.equal(codex.status, 0, codex.stderr);

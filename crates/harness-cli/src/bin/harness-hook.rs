@@ -7,7 +7,7 @@ use std::{
 };
 
 use harness_core::{
-    harness_home, home_dir,
+    harness_home,
     models::probe_runtimes,
     now_ms,
     spans::{append_span, AppSpan, SpanGuard},
@@ -101,14 +101,8 @@ fn git_summary(cwd: &Path) -> Option<String> {
     })
 }
 
-fn workbench_dir() -> PathBuf {
-    env::var_os("WORKBENCH_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".workbench"))
-}
 
-fn workbench_bins(wb: &Path) -> Vec<String> {
+fn shared_tool_bins(wb: &Path) -> Vec<String> {
     let mut bins: Vec<String> = fs::read_dir(wb.join("bin"))
         .ok()
         .map(|rd| {
@@ -122,14 +116,14 @@ fn workbench_bins(wb: &Path) -> Vec<String> {
     bins
 }
 
-fn render_workbench_index(wb: &Path, heading: Option<&str>) -> String {
-    let bins = workbench_bins(wb);
+fn render_shared_tools_index(wb: &Path, heading: Option<&str>) -> String {
+    let bins = shared_tool_bins(wb);
     let readme = fs::read_to_string(wb.join("README.md")).unwrap_or_default();
     let trimmed: String = readme.trim().chars().take(1800).collect();
     if bins.is_empty() && trimmed.is_empty() {
         return String::new();
     }
-    let title = heading.unwrap_or("## `~/.workbench` Snapshot");
+    let title = heading.unwrap_or("## Shared tools");
     let mut out = format!(
         "{title}\n- `bin/`: {}",
         if bins.is_empty() {
@@ -145,7 +139,7 @@ fn render_workbench_index(wb: &Path, heading: Option<&str>) -> String {
     out
 }
 
-fn workbench_fingerprint(wb: &Path) -> String {
+fn shared_tools_fingerprint(wb: &Path) -> String {
     let mut parts = Vec::new();
     if let Ok(meta) = fs::metadata(wb.join("README.md")) {
         let mtime = meta
@@ -156,7 +150,7 @@ fn workbench_fingerprint(wb: &Path) -> String {
             .unwrap_or(0);
         parts.push(format!("readme:{}:{}", meta.len(), mtime));
     }
-    for name in workbench_bins(wb) {
+    for name in shared_tool_bins(wb) {
         let mtime = fs::metadata(wb.join("bin").join(&name))
             .ok()
             .and_then(|m| m.modified().ok())
@@ -219,7 +213,7 @@ fn run_session_start(args: &[String]) {
         .into_iter()
         .filter(|b| which_exists(b))
         .collect();
-    let wb = workbench_dir();
+    let wb = harness_core::shared_tools_dir();
     let wb_bin = wb.join("bin");
     let senses: Vec<&str> = ["data-probe", "blind-check", "agent-harness"]
         .into_iter()
@@ -247,11 +241,7 @@ fn run_session_start(args: &[String]) {
             if ready.is_empty() { "none".into() } else { ready.join(", ") }
         ),
     ];
-    let problems = harness_core::setup::install_health();
-    if !problems.is_empty() {
-        lines.push(format!("- Harness install drift: {}", problems.join("; ")));
-    }
-    let wb_snap = render_workbench_index(&wb, None);
+    let wb_snap = render_shared_tools_index(&wb, None);
     if !wb_snap.is_empty() {
         lines.push(String::new());
         lines.push(wb_snap);
@@ -466,7 +456,7 @@ fn consume_permission_feedback(conv_id: &str) -> String {
         for e in non_prefix.iter().rev().take(3).rev() {
             out.push(format!("- `{}` — {}", e.preview, e.reasons.join("; ")));
         }
-        out.push("Next time: split chains into single flat commands, avoid `&&`/`for`/`$(...)`/`$VAR`, or wrap recurring workflows in a named `~/.workbench/bin/<tool>` subcommand so one approval covers future runs.".into());
+        out.push("Next time: split chains into single flat commands, avoid `&&`/`for`/`$(...)`/`$VAR`, or wrap recurring workflows in a named tool in the shared tools `bin/` so one approval covers future runs.".into());
     } else {
         out.push(format!(
             "{} more `BypassSandbox: true` call(s) ran ({total} total this session). Keep work inside the sandbox wherever possible to avoid approval pauses.",
@@ -488,9 +478,9 @@ fn run_pre_invocation(args: &[String]) {
         .unwrap_or("default");
     let mut inject_steps: Vec<Value> = Vec::new();
 
-    // 1. Mid-session ~/.workbench drift check
-    let wb = workbench_dir();
-    let fp = workbench_fingerprint(&wb);
+    // 1. Mid-session shared-tools drift check
+    let wb = harness_core::shared_tools_dir();
+    let fp = shared_tools_fingerprint(&wb);
     let fp_dir = env::temp_dir().join("agent-harness-wb-fp");
     let _ = fs::create_dir_all(&fp_dir);
     let fp_file = fp_dir.join(format!("{}.fp", safe_conv_id(conv_id)));
@@ -501,7 +491,7 @@ fn run_pre_invocation(args: &[String]) {
         }
     } else if !fp.is_empty() && fp != prev_fp {
         let _ = fs::write(&fp_file, &fp);
-        let snap = render_workbench_index(&wb, Some("## Updated `~/.workbench` Snapshot (Changed Mid-Session)"));
+        let snap = render_shared_tools_index(&wb, Some("## Shared tools (changed mid-session)"));
         if !snap.is_empty() {
             inject_steps.push(json!({ "systemMessage": { "systemMessage": snap } }));
         }
@@ -591,7 +581,7 @@ mod tests {
 
     #[test]
     fn detects_compound_bypass_chains_and_ignores_quotes() {
-        let (ok1, _, _) = analyze_command_shape("/opt/workbench/bin/agent-harness status");
+        let (ok1, _, _) = analyze_command_shape("/opt/tools/bin/agent-harness status");
         assert!(ok1);
         let (ok2, _, _) = analyze_command_shape("git commit -m \"fix: use buffer && drop viewer\"");
         assert!(ok2);

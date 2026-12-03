@@ -28,11 +28,14 @@ to see what happened when they did.
 ## Build
 
 ```bash
-cargo build --release -p harness-cli                     # agent-harness, blind-check, data-probe
+cargo install --path crates/harness-cli                   # agent-harness, blind-check, data-probe, harness-hook
 docker build -t agent-harness:latest -f sandbox/Dockerfile .  # portable environment: agent-wm + agent runtimes; runs all Rust tests
 ```
 
-The `bin/` wrappers find the release binaries; put `bin/` on your `PATH` (or `npm install -g .`).
+The harness never writes your global agent config (`~/.claude`, `~/.codex`, `~/.gemini`,
+`~/.pi`). Agents it launches get their hooks, rules and tools from `~/.agent-harness/`; tools that
+agents build for reuse live in `~/.agent-harness/shared-tools/` and are on `PATH` only for those
+agents.
 
 ## Use
 
@@ -65,6 +68,5 @@ The compositor's tests run inside the Docker build.
   cannot be a real Linux session compositor.
 - Chromium inside the container runs with `--no-sandbox` (Docker's default profile blocks its
   sandbox).
-- `agent-harness init` still writes hooks and rule symlinks into global agent config
-  (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`). This is being replaced by harness-owned config
-  for the agents the harness launches; until then, prefer `init --dry-run` to see what it would do.
+- Harness-launched agents on the host (outside the container) don't get the harness hooks and
+  shared tools yet; that launcher is the next piece of work.

@@ -1,7 +1,7 @@
 ## Environment & Tools
 
 - Use the live measured environment snapshot injected at session start (OS, CPUs, RAM, privileges, preinstalled toolchains, git status) rather than assuming what is installed or privileged.
-- `~/.workbench` persists across projects with `~/.workbench/bin` on `$PATH` (keep `README.md` under 2 KB; indexed at session start alongside a measured `bin/` manifest). Build reusable diagnostic or sensory executables there whenever better perception helps.
+- Shared tools (`~/.agent-harness/shared-tools`, `bin/` on `$PATH`) persist across projects (keep `README.md` under 2 KB; indexed at session start alongside a measured `bin/` manifest). Build reusable diagnostic or sensory executables there whenever better perception helps.
 - **Direct zero-token senses (run first — deterministic, 0 LLM tokens):**
   - `data-probe <file...>` — full-file CSV/TSV/JSON/NDJSON/SQLite schema drift, mixed types, late nulls, malformed/ragged rows.
   - `agent-harness profile [latest|<id>|fleet]` — measured execution spans, token burn, retries, errors, and interactive HTML flamecharts.
