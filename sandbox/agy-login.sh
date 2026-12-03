@@ -1,9 +1,9 @@
 #!/bin/sh
-# One-time Linux agy authentication into <repo>/sandbox/.agy-auth
-# Run interactively in your terminal; follow the printed OAuth URL and paste the code.
+# One-time Linux agy login for agents in the workspace, stored in the harness's agy home
+# (~/.agent-harness/agents/.gemini/antigravity-cli). Run it in your terminal; follow the
+# printed OAuth URL and paste the code.
 set -e
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-AUTH_DIR="$SCRIPT_DIR/.agy-auth"
+AUTH_DIR="${AGENT_HARNESS_HOME:-$HOME/.agent-harness}/agents/.gemini/antigravity-cli"
 mkdir -p "$AUTH_DIR"
 exec docker run -it --rm \
   --hostname devbox \

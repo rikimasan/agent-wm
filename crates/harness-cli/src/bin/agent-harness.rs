@@ -465,7 +465,17 @@ fn main() {
                     summary["platform"].as_str().unwrap_or("")
                 );
                 println!("Environment image: {}", summary["image"].as_str().unwrap_or(""));
-                println!("Shared tools: {}\n", summary["sharedTools"].as_str().unwrap_or(""));
+                println!("Shared tools: {}", summary["sharedTools"].as_str().unwrap_or(""));
+                println!("Agent homes: {}", summary["agentHomes"].as_str().unwrap_or(""));
+                let creds: Vec<&str> = summary["credentials"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                println!(
+                    "Credentials ({}): {}\n",
+                    summary["credentialsDir"].as_str().unwrap_or(""),
+                    if creds.is_empty() { "none".into() } else { creds.join(", ") }
+                );
                 println!("Runtimes:");
                 if let Some(arr) = summary["runtimes"].as_array() {
                     for r in arr {

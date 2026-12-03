@@ -10,7 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{harness_home, home_dir, now_ms};
+use crate::{agent_homes::ConfigDirs, harness_home, now_ms};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -376,44 +376,53 @@ fn store_cached_session(path: PathBuf, mtime: u64, len: u64, sess: &LiveSession)
 /// Discover recent sessions natively across `agy`, `codex`, `claude`, and `pi`,
 /// using `(mtime, size)` caching so unchanged transcripts cost ~0 I/O.
 pub fn discover_live_sessions(limit: usize) -> Vec<LiveSession> {
-    let home = home_dir();
     let now = now_ms();
     let links = load_session_links();
     let mut results = Vec::new();
 
+    // The user's own runtime folders and the harness's agent homes (workspace agents) share
+    // one layout, so both are scanned the same way.
+    let homes = [ConfigDirs::user(), ConfigDirs::harness()];
+
     // 1. Antigravity brain sessions
-    let brain = home.join(".gemini").join("antigravity-cli").join("brain");
-    if let Ok(entries) = fs::read_dir(&brain) {
-        let mut agy_files: Vec<(String, PathBuf, u64, u64)> = Vec::new();
-        for ent in entries.flatten() {
-            let id = ent.file_name().to_string_lossy().into_owned();
-            if id.starts_with('.') {
-                continue;
-            }
-            let tr = ent.path().join(".system_generated").join("logs").join("transcript.jsonl");
-            if let Ok(meta) = fs::metadata(&tr) {
-                if meta.is_file() && meta.len() > 0 {
-                    agy_files.push((id, tr, mtime_ms(&meta), meta.len()));
+    for brain in homes.iter().map(|h| h.gemini.join("antigravity-cli").join("brain")) {
+        if let Ok(entries) = fs::read_dir(&brain) {
+            let mut agy_files: Vec<(String, PathBuf, u64, u64)> = Vec::new();
+            for ent in entries.flatten() {
+                let id = ent.file_name().to_string_lossy().into_owned();
+                if id.starts_with('.') {
+                    continue;
+                }
+                let tr = ent.path().join(".system_generated").join("logs").join("transcript.jsonl");
+                if let Ok(meta) = fs::metadata(&tr) {
+                    if meta.is_file() && meta.len() > 0 {
+                        agy_files.push((id, tr, mtime_ms(&meta), meta.len()));
+                    }
                 }
             }
-        }
-        agy_files.sort_by(|a, b| b.2.cmp(&a.2));
-        for (id, tr, mt, len) in agy_files.into_iter().take(limit) {
-            if let Some(s) = cached_session(&tr, mt, len, now) {
-                results.push(s);
-            } else if let Some(s) = parse_agy_session(&id, &tr, mt, now, &links) {
-                store_cached_session(tr, mt, len, &s);
-                results.push(s);
+            agy_files.sort_by(|a, b| b.2.cmp(&a.2));
+            for (id, tr, mt, len) in agy_files.into_iter().take(limit) {
+                if let Some(s) = cached_session(&tr, mt, len, now) {
+                    results.push(s);
+                } else if let Some(s) = parse_agy_session(&id, &tr, mt, now, &links) {
+                    store_cached_session(tr, mt, len, &s);
+                    results.push(s);
+                }
             }
         }
     }
 
     // 2. Codex / Claude / Pi JSONL sessions
-    let sources: [(&str, PathBuf); 3] = [
-        ("codex", home.join(".codex").join("sessions")),
-        ("claude", home.join(".claude").join("projects")),
-        ("pi", home.join(".pi").join("agent").join("sessions")),
-    ];
+    let sources: Vec<(&str, PathBuf)> = homes
+        .iter()
+        .flat_map(|h| {
+            [
+                ("codex", h.codex.join("sessions")),
+                ("claude", h.claude.join("projects")),
+                ("pi", h.pi.join("agent").join("sessions")),
+            ]
+        })
+        .collect();
     for (rt, root) in sources {
         let mut files = Vec::new();
         walk_jsonl(&root, &mut files, 0);

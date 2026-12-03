@@ -1,10 +1,11 @@
+pub mod agent_homes;
 pub mod fleet;
 pub mod http_client;
 pub mod models;
 pub mod profile;
 pub mod sessions;
-pub mod status;
 pub mod spans;
+pub mod status;
 pub mod wm_client;
 
 use std::path::PathBuf;

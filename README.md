@@ -33,10 +33,21 @@ cargo install --path wm --bin agent-wm-view               # Linux only: the nati
 docker build -t agent-harness:latest -f sandbox/Dockerfile .  # portable environment: agent-wm + agent runtimes; runs all Rust tests
 ```
 
-The harness never writes your global agent config (`~/.claude`, `~/.codex`, `~/.gemini`,
-`~/.pi`). Agents it launches get their hooks, rules and tools from `~/.agent-harness/`; tools that
-agents build for reuse live in `~/.agent-harness/shared-tools/` and are on `PATH` only for those
-agents.
+The harness never reads or writes your global agent config (`~/.claude`, `~/.codex`,
+`~/.gemini`, `~/.pi`). Agents in the workspace get their own homes under
+`~/.agent-harness/agents/` (rules, hooks and their sessions), tools that agents build for reuse
+live in `~/.agent-harness/shared-tools/`, and `agent-harness sessions`/`profile` read those
+homes alongside yours.
+
+Logins for agents in the workspace:
+
+- **Codex** uses your `~/.codex/auth.json` (mounted read-only).
+- **Claude Code** keeps its Mac login in the Keychain, which Linux can't read: run
+  `claude setup-token` and save the token to `~/.agent-harness/credentials/CLAUDE_CODE_OAUTH_TOKEN`.
+- **API keys** go in the same folder, one file per variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+  `GEMINI_API_KEY`). The folder is mounted read-only and exported only when an agent starts, so
+  keys don't appear in `docker inspect` or `ps`.
+- **agy** logs in once inside the container: `sandbox/agy-login.sh`.
 
 ## Use
 

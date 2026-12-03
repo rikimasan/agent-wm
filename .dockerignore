@@ -7,6 +7,14 @@
 !wm/**
 !sandbox/
 !sandbox/**
+# Compiled into the binaries with include_str!
+!macos/
+!macos/**
+!src/
+!src/rules/
+!src/rules/**
+!extensions/
+!extensions/**
 target/
 wm/target/
 wm/.verify/

@@ -407,11 +407,8 @@ impl State {
             runtime.into(),
         ];
         if runtime == "codex" {
-            let cwd = std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-                .unwrap_or_else(|| "/tmp".into());
-            ensure_codex_project_trusted(&cwd);
+            // The workspace folder's trust comes from the harness-owned Codex home
+            // (agent_homes::prepare); the WM never edits agent config.
             cmd.push("--no-daemon".into());
         }
         let pid = self.spawn(&cmd, None, None)?;
@@ -977,21 +974,4 @@ fn evdev_to_ascii(code: u32, shift: bool) -> Option<char> {
         }
     }
     None
-}
-
-/// Ensures Codex CLI trusts the mounted workspace directory without blocking on an interactive
-/// first-run trust prompt inside the container.
-fn ensure_codex_project_trusted(cwd: &str) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let cfg_dir = std::path::PathBuf::from(home).join(".codex");
-    let cfg_path = cfg_dir.join("config.toml");
-    let header = format!("[projects.\"{cwd}\"]");
-    let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-    if existing.contains(&header) {
-        return;
-    }
-    let _ = std::fs::create_dir_all(&cfg_dir);
-    let sep = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
-    let updated = format!("{existing}{sep}\n{header}\ntrust_level = \"trusted\"\n");
-    let _ = std::fs::write(&cfg_path, updated);
 }

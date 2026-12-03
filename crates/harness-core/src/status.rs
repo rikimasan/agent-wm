@@ -6,7 +6,12 @@ use std::env;
 
 use serde_json::{json, Value};
 
-use crate::{models::probe_runtimes, shared_tools_dir, wm_client::default_image};
+use crate::{
+    agent_homes::{agents_root, credentials_dir, present_credentials},
+    models::probe_runtimes,
+    shared_tools_dir,
+    wm_client::default_image,
+};
 
 pub fn get_harness_status() -> Value {
     let runtimes: Vec<Value> = probe_runtimes()
@@ -26,6 +31,9 @@ pub fn get_harness_status() -> Value {
         "platform": format!("{}/{}", env::consts::OS, env::consts::ARCH),
         "image": default_image(),
         "sharedTools": shared_tools_dir(),
+        "agentHomes": agents_root(),
+        "credentialsDir": credentials_dir(),
+        "credentials": present_credentials(),
         "runtimes": runtimes,
     })
 }

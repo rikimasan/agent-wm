@@ -8,13 +8,16 @@ RUN mkdir -p /usr/libexec/pi-agent /usr/libexec/codex-agent /usr/libexec/claude-
     && npm install -g --prefix /usr/libexec/claude-agent @anthropic-ai/claude-code \
     && npm cache clean --force \
     && PI_ENTRY=$(readlink -f /usr/libexec/pi-agent/bin/pi) \
-    && printf '#!/bin/sh\nexec /usr/libexec/pi-agent/rt "%s" "$@"\n' "$PI_ENTRY" > /usr/libexec/pi-agent/pi-wrapper \
+    && printf '#!/bin/sh\n. /usr/local/lib/agent-credentials.sh\nexec /usr/libexec/pi-agent/rt "%s" "$@"\n' "$PI_ENTRY" > /usr/libexec/pi-agent/pi-wrapper \
     && chmod +x /usr/libexec/pi-agent/pi-wrapper \
     && CODEX_ENTRY=$(readlink -f /usr/libexec/codex-agent/bin/codex) \
-    && printf '#!/bin/sh\nexec /usr/libexec/pi-agent/rt "%s" "$@"\n' "$CODEX_ENTRY" > /usr/libexec/codex-agent/codex-wrapper \
+    && printf '#!/bin/sh\n. /usr/local/lib/agent-credentials.sh\nexec /usr/libexec/pi-agent/rt "%s" "$@"\n' "$CODEX_ENTRY" > /usr/libexec/codex-agent/codex-wrapper \
     && chmod +x /usr/libexec/codex-agent/codex-wrapper \
     && CLAUDE_ENTRY=$(readlink -f /usr/libexec/claude-agent/bin/claude) \
-    && printf '#!/bin/sh\nexec /usr/libexec/pi-agent/rt "%s" "$@"\n' "$CLAUDE_ENTRY" > /usr/libexec/claude-agent/claude-wrapper \
+    # Claude Code now ships a native executable (claude.exe); older releases were a Node script.
+    && if [ "$(head -c 4 "$CLAUDE_ENTRY" | tail -c 3)" = "ELF" ]; then CLAUDE_RUN="exec \"$CLAUDE_ENTRY\""; \
+       else CLAUDE_RUN="exec /usr/libexec/pi-agent/rt \"$CLAUDE_ENTRY\""; fi \
+    && printf '#!/bin/sh\n. /usr/local/lib/agent-credentials.sh\n%s "$@"\n' "$CLAUDE_RUN" > /usr/libexec/claude-agent/claude-wrapper \
     && chmod +x /usr/libexec/claude-agent/claude-wrapper
 
 # Stage 1b: isolated google-colab-cli runtime (kept under /usr/libexec/colab-cli so python3 isn't exposed on PATH)
@@ -39,6 +42,10 @@ WORKDIR /src
 COPY Cargo.toml /src/Cargo.toml
 COPY crates/ /src/crates/
 COPY wm/ /src/wm/
+# Files compiled into the binaries with include_str! (viewer sources, agent rules, pi extension).
+COPY macos/ /src/macos/
+COPY src/rules/ /src/src/rules/
+COPY extensions/ /src/extensions/
 # All targets: agent-wm is a bin crate, so `--lib` alone never ran its unit tests.
 RUN CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo test --workspace \
     && CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo build --release -p agent-wm -p harness-cli \
@@ -107,6 +114,7 @@ RUN chmod 0755 /usr/local/bin/agent-wm /usr/local/bin/agent-wm-view /usr/local/b
 COPY --from=pi-runtime /usr/libexec/pi-agent /usr/libexec/pi-agent
 COPY --from=pi-runtime /usr/libexec/codex-agent /usr/libexec/codex-agent
 COPY --from=pi-runtime /usr/libexec/claude-agent /usr/libexec/claude-agent
+COPY sandbox/agent-credentials.sh /usr/local/lib/agent-credentials.sh
 RUN ln -s /usr/libexec/pi-agent/pi-wrapper /usr/local/bin/pi \
     && ln -s /usr/libexec/codex-agent/codex-wrapper /usr/local/bin/codex \
     && ln -s /usr/libexec/claude-agent/claude-wrapper /usr/local/bin/claude \
@@ -149,6 +157,8 @@ RUN groupadd -g 1000 agent \
 
 USER agent
 ENV HOME=/home/agent
+# Keeps Claude Code's state file (.claude.json) inside its agent home instead of $HOME.
+ENV CLAUDE_CONFIG_DIR=/home/agent/.claude
 ENV PATH="/home/agent/.local/bin:/home/agent/.agent-harness/shared-tools/bin:${PATH}"
 
 # Neutral commit identity so git works for agents; not tied to any person.

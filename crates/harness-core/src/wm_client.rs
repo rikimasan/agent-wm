@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::{
-    harness_home, home_dir,
+    agent_homes::{self, agents_root, credentials_dir, ConfigDirs, CONTAINER_CREDENTIALS, CONTAINER_WORKSPACE},
+    harness_home, home_dir, shared_tools_dir,
     http_client::{http_get_bytes, http_get_json, http_post_json},
     now_ms,
 };
@@ -535,69 +536,73 @@ fn detect_container_home(image: &str) -> String {
     "/tmp/agent-home".into()
 }
 
-fn build_docker_workspace_mounts(image: &str, project_dir: Option<&str>, isolated: bool, no_host_data: bool) -> Vec<String> {
+/// Docker arguments that give the container its workspace folder and, unless `no_host_data`,
+/// the harness-owned agent homes, shared tools and credentials. The user's own agent config
+/// folders are never mounted (see `agent_homes`).
+fn build_docker_workspace_mounts(
+    image: &str,
+    project_dir: Option<&str>,
+    isolated: bool,
+    no_host_data: bool,
+) -> Result<Vec<String>, String> {
     let Some(proj) = project_dir else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let container_home = detect_container_home(image);
     let mut out = Vec::new();
+    let mut mount = |host: &Path, container: String, read_only: bool| {
+        out.push("-v".into());
+        out.push(format!("{}:{container}{}", host.display(), if read_only { ":ro" } else { "" }));
+    };
     let abs_proj = fs::canonicalize(proj).unwrap_or_else(|_| PathBuf::from(proj));
     if abs_proj.exists() {
-        let target_proj = format!("{container_home}/projects/workspace");
-        out.push("-v".into());
-        out.push(format!("{}:{target_proj}", abs_proj.display()));
-        out.push("-w".into());
-        out.push(target_proj);
+        mount(&abs_proj, format!("{container_home}/{CONTAINER_WORKSPACE}"), false);
     }
     if no_host_data {
-        return out;
+        return Ok(with_workdir(out, &container_home, abs_proj.exists()));
     }
-    let home = home_dir();
-    let ah_dir = if isolated {
+    // An isolated workspace gets fresh agent homes and shared tools, not the persistent ones.
+    let (agents_base, shared_tools) = if isolated {
         let iso = env::temp_dir().join(format!("ah-isolated-{}-{}", std::process::id(), now_ms()));
-        let _ = fs::create_dir_all(&iso);
-        iso
+        (iso.join("agents"), iso.join("shared-tools"))
     } else {
-        let d = harness_home();
-        let _ = fs::create_dir_all(&d);
-        d
+        (agents_root(), shared_tools_dir())
     };
-    let mut auth_mounts: Vec<(PathBuf, String, bool)> = vec![
-        (home.join(".codex/auth.json"), format!("{container_home}/.codex/auth.json"), true),
-        (home.join(".claude.json"), format!("{container_home}/.claude.json"), isolated),
-        (ah_dir, format!("{container_home}/.agent-harness"), false),
-    ];
+    let dirs = ConfigDirs::under(&agents_base);
+    agent_homes::prepare(&dirs, &container_home)?;
+    for (host, name) in dirs.mounts() {
+        mount(host, format!("{container_home}/{name}"), false);
+    }
+    // Codex's login: one file, read-only (a token refresh in the container must not rotate
+    // the host's login out from under it).
+    let codex_auth = home_dir().join(".codex/auth.json");
+    if codex_auth.is_file() {
+        mount(&codex_auth, format!("{container_home}/.codex/auth.json"), true);
+    }
+    fs::create_dir_all(shared_tools.join("bin")).map_err(|e| format!("Failed creating shared tools: {e}"))?;
+    mount(&shared_tools, format!("{container_home}/.agent-harness/shared-tools"), false);
     if !isolated {
-        auth_mounts.extend([
-            (home.join(".codex/sessions"), format!("{container_home}/.codex/sessions"), true),
-            (home.join(".claude"), format!("{container_home}/.claude"), false),
-            (home.join(".pi"), format!("{container_home}/.pi"), false),
-            (
-                home.join(".gemini/antigravity-cli"),
-                format!("{container_home}/.gemini/antigravity-cli"),
-                false,
-            ),
-        ]);
-    }
-    for (host_p, cont_p, ro) in auth_mounts {
-        if host_p.exists() {
-            out.push("-v".into());
-            out.push(format!(
-                "{}:{cont_p}{}",
-                host_p.display(),
-                if ro { ":ro" } else { "" }
-            ));
+        let traces = harness_home().join("traces");
+        let _ = fs::create_dir_all(&traces);
+        mount(&traces, format!("{container_home}/.agent-harness/traces"), false);
+        let blind = harness_home().join("blind-traces");
+        if blind.is_dir() {
+            mount(&blind, format!("{container_home}/.agent-harness/blind-traces"), true);
         }
     }
-    for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"] {
-        if let Ok(val) = env::var(key) {
-            if !val.is_empty() {
-                out.push("-e".into());
-                out.push(format!("{key}={val}"));
-            }
-        }
+    let creds = credentials_dir();
+    if creds.is_dir() {
+        mount(&creds, CONTAINER_CREDENTIALS.to_string(), true);
     }
-    out
+    Ok(with_workdir(out, &container_home, abs_proj.exists()))
+}
+
+fn with_workdir(mut args: Vec<String>, container_home: &str, has_workspace: bool) -> Vec<String> {
+    if has_workspace {
+        args.push("-w".into());
+        args.push(format!("{container_home}/{CONTAINER_WORKSPACE}"));
+    }
+    args
 }
 
 fn launch_commands(session: &WmSessionRecord, target: &WmTarget) -> Result<Vec<Vec<String>>, String> {
@@ -895,7 +900,7 @@ fn launch_backend(
             persist_record(file, rec)?;
             let cname = rec.container_name.clone().unwrap_or_else(|| "agent-wm".into());
             let mut dargs = vec!["run".into(), "-d".into(), "--rm".into()];
-            dargs.extend(build_docker_workspace_mounts(image, project_dir, isolated, no_host_data));
+            dargs.extend(build_docker_workspace_mounts(image, project_dir, isolated, no_host_data)?);
             if !no_host_data {
                 if let Some(tz) = host_timezone() {
                     dargs.push("-e".into());
@@ -1356,6 +1361,43 @@ pub fn open_agent_harness_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_mounts_use_harness_homes_never_user_config() {
+        let root = env::temp_dir().join(format!("ah-mounts-{}", std::process::id()));
+        let user_home = root.join("home");
+        let harness = root.join("harness");
+        let project = root.join("project");
+        for d in [user_home.join(".claude"), user_home.join(".codex"), project.clone(), harness.join("credentials")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(user_home.join(".codex/auth.json"), "{}").unwrap();
+        fs::write(harness.join("credentials/CLAUDE_CODE_OAUTH_TOKEN"), "secret-token").unwrap();
+        // Only this test sets these variables.
+        env::set_var("AGENT_HARNESS_LIVE_HOME", &user_home);
+        env::set_var("AGENT_HARNESS_HOME", &harness);
+        env::set_var("AGENT_WM_CONTAINER_HOME", "/home/agent");
+
+        let args = build_docker_workspace_mounts("img", project.to_str(), false, false).unwrap();
+        let joined = args.join(" ");
+        let user = user_home.to_string_lossy().to_string();
+        // The only thing taken from the user's home is Codex's login file, read-only.
+        let user_mounts: Vec<&String> = args.iter().filter(|a| a.starts_with(&user)).collect();
+        assert_eq!(user_mounts.len(), 1, "{joined}");
+        assert!(user_mounts[0].ends_with(".codex/auth.json:/home/agent/.codex/auth.json:ro"));
+        assert!(joined.contains(&format!("{}:/home/agent/.claude", harness.join("agents/.claude").display())));
+        assert!(joined.contains(&format!("{}:/run/agent-credentials:ro", harness.join("credentials").display())));
+        assert!(!joined.contains("secret-token"), "credential values never appear in docker args");
+        assert!(harness.join("agents/.claude/settings.json").is_file());
+
+        let none = build_docker_workspace_mounts("img", project.to_str(), false, true).unwrap();
+        assert_eq!(none.iter().filter(|a| a.as_str() == "-v").count(), 1, "no-host-data mounts only the workspace");
+
+        for k in ["AGENT_HARNESS_LIVE_HOME", "AGENT_HARNESS_HOME", "AGENT_WM_CONTAINER_HOME"] {
+            env::remove_var(k);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn viewer_build_key_is_content_addressed() {
