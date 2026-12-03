@@ -29,6 +29,7 @@ to see what happened when they did.
 
 ```bash
 cargo install --path crates/harness-cli                   # agent-harness, blind-check, data-probe, harness-hook
+cargo install --path wm --bin agent-wm-view               # Linux only: the native viewer (macOS builds its own on first use)
 docker build -t agent-harness:latest -f sandbox/Dockerfile .  # portable environment: agent-wm + agent runtimes; runs all Rust tests
 ```
 

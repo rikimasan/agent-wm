@@ -2,13 +2,13 @@
 //! (detected agent runtimes, the environment image, the shared tools folder).
 //! The harness never writes global agent config; see `shared_tools_dir` in lib.rs.
 
-use std::{env, path::Path};
+use std::env;
 
 use serde_json::{json, Value};
 
 use crate::{models::probe_runtimes, shared_tools_dir, wm_client::default_image};
 
-pub fn get_harness_status(package_root: &Path) -> Value {
+pub fn get_harness_status() -> Value {
     let runtimes: Vec<Value> = probe_runtimes()
         .into_iter()
         .map(|rt| {
@@ -23,7 +23,6 @@ pub fn get_harness_status(package_root: &Path) -> Value {
         })
         .collect();
     json!({
-        "packageRoot": package_root,
         "platform": format!("{}/{}", env::consts::OS, env::consts::ARCH),
         "image": default_image(),
         "sharedTools": shared_tools_dir(),

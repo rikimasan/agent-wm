@@ -21,7 +21,15 @@ use crate::{
     now_ms,
 };
 
-const MACOS_VIEWER_SOURCES: [&str; 3] = ["KeyMap.swift", "Protocol.swift", "App.swift"];
+/// The macOS viewer's Swift sources, compiled into this binary so an installed `agent-harness`
+/// can build its viewer from any directory without a checkout of the repo.
+const MACOS_VIEWER_SOURCES: [(&str, &str); 3] = [
+    ("KeyMap.swift", include_str!("../../../macos/KeyMap.swift")),
+    ("Protocol.swift", include_str!("../../../macos/Protocol.swift")),
+    ("App.swift", include_str!("../../../macos/App.swift")),
+];
+const MACOS_VIEWER_SWIFTC_ARGS: [&str; 6] =
+    ["-O", "-parse-as-library", "-module-cache-path", "/tmp/swift-module-cache", "-framework", "AppKit"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -684,93 +692,84 @@ pub fn spawn_in_wm_session(name: &str, target: &WmTarget) -> Result<Value, Strin
     Ok(last)
 }
 
-pub fn package_root_from_exe() -> PathBuf {
-    if let Ok(r) = env::var("AGENT_HARNESS_ROOT") {
-        if !r.is_empty() {
-            return PathBuf::from(r);
+/// 64-bit FNV-1a: a stable content hash (unlike `DefaultHasher`, it never changes between Rust
+/// releases), used to name the viewer build so a changed source always means a new build.
+fn fnv1a64(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for b in part.iter().chain(&[0u8]) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    if let Ok(exe) = env::current_exe().and_then(fs::canonicalize) {
-        // `<root>/target/release/<bin>` -> up 3; `<root>/bin/<bin>` -> up 2
-        for anc in exe.ancestors().skip(1).take(4) {
-            if anc.join("src").join("rules").join("agent-rules.md").is_file()
-                || anc.join("macos").join("App.swift").is_file()
-            {
-                return anc.to_path_buf();
+    h
+}
+
+fn mac_viewer_build_key() -> String {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for (name, src) in &MACOS_VIEWER_SOURCES {
+        parts.push(name.as_bytes());
+        parts.push(src.as_bytes());
+    }
+    for a in &MACOS_VIEWER_SWIFTC_ARGS {
+        parts.push(a.as_bytes());
+    }
+    format!("{:016x}", fnv1a64(&parts))
+}
+
+/// Builds the macOS viewer from the embedded sources into
+/// `~/.agent-harness/viewer/<content-hash>/agent-wm-view`, reusing it while the sources are
+/// unchanged. Older builds are removed.
+pub fn ensure_mac_viewer_binary() -> Result<PathBuf, String> {
+    let root = harness_home().join("viewer");
+    let key = mac_viewer_build_key();
+    let dir = root.join(&key);
+    let bin = dir.join("agent-wm-view");
+    if !bin.is_file() {
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).map_err(|e| format!("Failed creating {}: {e}", src_dir.display()))?;
+        let mut args: Vec<String> = MACOS_VIEWER_SWIFTC_ARGS.iter().map(|a| a.to_string()).collect();
+        for (name, src) in &MACOS_VIEWER_SOURCES {
+            let p = src_dir.join(name);
+            fs::write(&p, src).map_err(|e| format!("Failed writing {}: {e}", p.display()))?;
+            args.push(p.to_string_lossy().into_owned());
+        }
+        let tmp = dir.join(format!("agent-wm-view.{}.tmp", std::process::id()));
+        args.push("-o".into());
+        args.push(tmp.to_string_lossy().into_owned());
+        let out = Command::new("swiftc")
+            .args(&args)
+            .output()
+            .map_err(|e| format!("Failed invoking swiftc (install Xcode command-line tools): {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("swiftc failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        fs::rename(&tmp, &bin).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed installing macOS viewer binary: {e}")
+        })?;
+    }
+    if let Ok(entries) = fs::read_dir(&root) {
+        for e in entries.flatten() {
+            if e.file_name() != key.as_str() && e.path().is_dir() {
+                let _ = fs::remove_dir_all(e.path());
             }
         }
     }
-    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    Ok(bin)
 }
 
-pub fn ensure_mac_viewer_binary(package_root: &Path) -> Result<PathBuf, String> {
-    let src_dir = package_root.join("macos");
-    let mut sources = Vec::new();
-    let mut newest_src = std::time::UNIX_EPOCH;
-    for name in MACOS_VIEWER_SOURCES {
-        let p = src_dir.join(name);
-        if !p.is_file() {
-            return Err(format!("Missing native macOS viewer source: {}", p.display()));
-        }
-        if let Ok(mt) = fs::metadata(&p).and_then(|m| m.modified()) {
-            if mt > newest_src {
-                newest_src = mt;
-            }
-        }
-        sources.push(p);
-    }
-    let out_dir = harness_home().join("bin");
-    let out_bin = out_dir.join("agent-wm-view");
-    if let Ok(mt) = fs::metadata(&out_bin).and_then(|m| m.modified()) {
-        if mt >= newest_src {
-            return Ok(out_bin);
-        }
-    }
-    let _ = fs::create_dir_all(&out_dir);
-    let tmp_bin = out_dir.join(format!("agent-wm-view.{}.tmp", std::process::id()));
-    let mut args: Vec<String> = vec![
-        "-O".into(),
-        "-parse-as-library".into(),
-        "-module-cache-path".into(),
-        "/tmp/swift-module-cache".into(),
-        "-framework".into(),
-        "AppKit".into(),
-    ];
-    for s in &sources {
-        args.push(s.to_string_lossy().into_owned());
-    }
-    args.push("-o".into());
-    args.push(tmp_bin.to_string_lossy().into_owned());
-    let out = Command::new("swiftc")
-        .args(&args)
-        .output()
-        .map_err(|e| format!("Failed invoking swiftc: {e}"))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&tmp_bin);
-        return Err(format!(
-            "swiftc failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    fs::rename(&tmp_bin, &out_bin).map_err(|e| {
-        let _ = fs::remove_file(&tmp_bin);
-        format!("Failed installing macOS viewer binary: {e}")
-    })?;
-    Ok(out_bin)
-}
-
-fn find_linux_viewer_binary(package_root: &Path) -> Option<PathBuf> {
+/// `agent-wm-view` on Linux: `$AGENT_WM_VIEW_BIN`, else the first one on PATH
+/// (`cargo install --path wm --bin agent-wm-view`).
+fn find_linux_viewer_binary() -> Option<PathBuf> {
     if let Ok(b) = env::var("AGENT_WM_VIEW_BIN") {
         let p = PathBuf::from(b);
         if p.is_file() {
             return Some(p);
         }
     }
-    let mut cands = vec![
-        package_root.join("target/release/agent-wm-view"),
-        PathBuf::from("/usr/local/bin/agent-wm-view"),
-        package_root.join("target/debug/agent-wm-view"),
-    ];
+    let mut cands = Vec::new();
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             cands.push(dir.join("agent-wm-view"));
@@ -783,8 +782,8 @@ fn find_linux_viewer_binary(package_root: &Path) -> Option<PathBuf> {
     })
 }
 
-pub fn open_wm_viewer(name: &str, package_root: &Path) -> Result<Value, String> {
-    let (viewer_kind, bin, child) = spawn_wm_viewer_child(name, package_root)?;
+pub fn open_wm_viewer(name: &str) -> Result<Value, String> {
+    let (viewer_kind, bin, child) = spawn_wm_viewer_child(name)?;
     Ok(json!({
         "viewer": viewer_kind,
         "bin": bin,
@@ -795,17 +794,16 @@ pub fn open_wm_viewer(name: &str, package_root: &Path) -> Result<Value, String> 
 
 fn spawn_wm_viewer_child(
     name: &str,
-    package_root: &Path,
 ) -> Result<(&'static str, PathBuf, std::process::Child), String> {
     let session = required_record(name)?;
     let (viewer_kind, bin) = if env::consts::OS == "macos" {
-        ("native-macos", ensure_mac_viewer_binary(package_root)?)
+        ("native-macos", ensure_mac_viewer_binary()?)
     } else if env::consts::OS == "linux" {
         if env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty() {
             return Err("No WAYLAND_DISPLAY set for Linux `agent-wm-view`; use headless `wm act look --out <png>`".into());
         }
-        let b = find_linux_viewer_binary(package_root)
-            .ok_or_else(|| "Linux viewport client `agent-wm-view` not found on PATH".to_string())?;
+        let b = find_linux_viewer_binary()
+            .ok_or_else(|| "Linux viewer `agent-wm-view` not found: install it with `cargo install --path wm --bin agent-wm-view` or set AGENT_WM_VIEW_BIN".to_string())?;
         ("native-wayland", b)
     } else {
         return Err("Native viewport requires macOS or Linux Wayland".into());
@@ -968,7 +966,7 @@ fn launch_backend(
     res
 }
 
-pub fn start_wm_session(opts: &StartWmOptions, package_root: &Path) -> Result<Value, String> {
+pub fn start_wm_session(opts: &StartWmOptions) -> Result<Value, String> {
     let name = opts.name.as_deref().unwrap_or("default");
     with_lifecycle(name, |file| {
         let existing = load_record(name)?;
@@ -1044,7 +1042,7 @@ pub fn start_wm_session(opts: &StartWmOptions, package_root: &Path) -> Result<Va
             }
         };
         if opts.open_viewer {
-            let _ = open_wm_viewer(&session.name, package_root)?;
+            let _ = open_wm_viewer(&session.name)?;
         }
         let mut out = serde_json::to_value(&session).unwrap_or(json!({}));
         if let Some(obj) = out.as_object_mut() {
@@ -1287,7 +1285,6 @@ pub fn open_agent_harness_workspace(
     no_host_data: bool,
     wait_viewer: bool,
     docker_image: Option<&str>,
-    package_root: &Path,
 ) -> Result<Value, String> {
     let isolated = isolated || no_host_data;
     let abs_proj = fs::canonicalize(project_dir)
@@ -1319,7 +1316,6 @@ pub fn open_agent_harness_workspace(
             project_dir: Some(abs_proj.clone()),
             target: WmTarget::default(),
         },
-        package_root,
     )?;
     let sess_port = started.get("port").and_then(|v| v.as_u64()).unwrap_or(8088) as u16;
     let has_toolbar = started
@@ -1339,7 +1335,7 @@ pub fn open_agent_harness_workspace(
             || (env::consts::OS == "linux"
                 && !env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty()));
     let viewer = if can_open_viewer {
-        let (kind, bin, mut child) = spawn_wm_viewer_child(name, package_root)?;
+        let (kind, bin, mut child) = spawn_wm_viewer_child(name)?;
         let pid = child.id();
         if wait_viewer {
             let _ = child.wait();
@@ -1360,6 +1356,18 @@ pub fn open_agent_harness_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_build_key_is_content_addressed() {
+        // Part boundaries count, so moving text between files changes the key.
+        assert_ne!(fnv1a64(&[b"ab"]), fnv1a64(&[b"a", b"b"]));
+        assert_ne!(fnv1a64(&[b"a"]), fnv1a64(&[b"b"]));
+        assert_eq!(fnv1a64(&[b"same"]), fnv1a64(&[b"same"]));
+        let key = mac_viewer_build_key();
+        assert_eq!(key.len(), 16);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(MACOS_VIEWER_SOURCES.iter().all(|(_, src)| src.contains("import")));
+    }
 
     #[test]
     fn rewrites_loopback_urls_for_docker_preserving_scheme_and_query() {

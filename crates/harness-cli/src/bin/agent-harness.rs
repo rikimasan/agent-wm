@@ -14,7 +14,7 @@ use harness_core::{
     status::get_harness_status,
     wm_client::{
         act_in_wm_session, get_wm_status, open_agent_harness_workspace, open_wm_viewer,
-        package_root_from_exe, spawn_in_wm_session, start_wm_session, stop_wm_session,
+        spawn_in_wm_session, start_wm_session, stop_wm_session,
         StartWmOptions, WmTarget,
     },
 };
@@ -64,7 +64,7 @@ Usage:
     );
 }
 
-fn run_wm(args: &[String], package_root: &Path) -> Result<(), String> {
+fn run_wm(args: &[String]) -> Result<(), String> {
     let Some(action) = args.first().map(String::as_str) else {
         print_wm_help();
         return Ok(());
@@ -176,10 +176,9 @@ fn run_wm(args: &[String], package_root: &Path) -> Result<(), String> {
                     project_dir: None,
                     target,
                 },
-                package_root,
             )?
         }
-        "open" => open_wm_viewer(name, package_root)?,
+        "open" => open_wm_viewer(name)?,
         "spawn" => spawn_in_wm_session(name, &target)?,
         "act" => act_in_wm_session(
             name,
@@ -320,7 +319,7 @@ fn format_sessions_tree(sessions: &[LiveSession]) -> String {
     lines.join("\n")
 }
 
-fn run_launch_workspace(args: &[String], initial_dir: Option<&str>, package_root: &Path) -> Result<(), String> {
+fn run_launch_workspace(args: &[String], initial_dir: Option<&str>) -> Result<(), String> {
     let mut dir = initial_dir.map(String::from).unwrap_or_default();
     let mut name = "default".to_string();
     let mut port: Option<u16> = None;
@@ -366,7 +365,7 @@ fn run_launch_workspace(args: &[String], initial_dir: Option<&str>, package_root
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".into());
     let proj = if dir.is_empty() { cwd } else { dir };
-    let res = open_agent_harness_workspace(&proj, &name, port, no_open, isolated, no_host_data, wait_viewer, None, package_root)?;
+    let res = open_agent_harness_workspace(&proj, &name, port, no_open, isolated, no_host_data, wait_viewer, None)?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res).unwrap());
     } else {
@@ -387,7 +386,6 @@ fn run_launch_workspace(args: &[String], initial_dir: Option<&str>, package_root
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let package_root = package_root_from_exe();
     let sub = args.first().map(String::as_str);
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
 
@@ -409,9 +407,9 @@ fn main() {
     };
 
     let outcome: Result<(), String> = match sub {
-        None => run_launch_workspace(&[], None, &package_root),
-        Some("open") => run_launch_workspace(rest, None, &package_root),
-        Some("wm") => run_wm(rest, &package_root),
+        None => run_launch_workspace(&[], None),
+        Some("open") => run_launch_workspace(rest, None),
+        Some("wm") => run_wm(rest),
         Some("profile") => run_profile(rest),
         Some("sessions") => {
             let as_json = has_flag("--json");
@@ -458,7 +456,7 @@ fn main() {
             Ok(())
         }
         Some("status") => {
-            let summary = get_harness_status(&package_root);
+            let summary = get_harness_status();
             if has_flag("--json") {
                 println!("{}", serde_json::to_string_pretty(&summary).unwrap());
             } else {
@@ -466,7 +464,6 @@ fn main() {
                     "agent-harness ({}, native Rust)",
                     summary["platform"].as_str().unwrap_or("")
                 );
-                println!("Package root: {}", summary["packageRoot"].as_str().unwrap_or(""));
                 println!("Environment image: {}", summary["image"].as_str().unwrap_or(""));
                 println!("Shared tools: {}\n", summary["sharedTools"].as_str().unwrap_or(""));
                 println!("Runtimes:");
@@ -487,7 +484,7 @@ fn main() {
             Ok(())
         }
         Some(dir) if !dir.starts_with('-') && Path::new(dir).is_dir() => {
-            run_launch_workspace(rest, Some(dir), &package_root)
+            run_launch_workspace(rest, Some(dir))
         }
         Some(other) => {
             eprintln!("Unknown subcommand: {other}\n");

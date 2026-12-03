@@ -1,7 +1,6 @@
 #!/usr/bin/env sh
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-export AGENT_HARNESS_ROOT="$ROOT"
 for CAND in \
   "$ROOT/target/release/blind-check" \
   "/usr/local/bin/blind-check" \
