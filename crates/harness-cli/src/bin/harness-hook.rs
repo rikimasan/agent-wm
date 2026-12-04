@@ -241,6 +241,17 @@ fn run_session_start(args: &[String]) {
             if ready.is_empty() { "none".into() } else { ready.join(", ") }
         ),
     ];
+    // Probed, not assumed: true in the harness image, false on most hosts.
+    let can_install = which_exists("apt-get")
+        && std::process::Command::new("sudo")
+            .args(["-n", "true"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if can_install {
+        lines.push("- Installing software is allowed: `sudo apt install <package>` (no password)".into());
+    }
     let wb_snap = render_shared_tools_index(&wb, None);
     if !wb_snap.is_empty() {
         lines.push(String::new());
