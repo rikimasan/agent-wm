@@ -155,6 +155,18 @@ pub(super) struct Settle {
     pub(super) timeout: Duration,
 }
 
+/// A `key` or `type` request being played out over time (see `input::plan_strokes`); its reply
+/// is sent once the last key is up.
+pub(super) struct KeyScript {
+    pub(super) id: Value,
+    pub(super) response: ReplySender,
+    pub(super) steps: std::collections::VecDeque<crate::input::KeyStep>,
+    pub(super) started: Option<Instant>,
+    pub(super) start_ms: u64,
+    pub(super) span: &'static str,
+    pub(super) payload: Value,
+}
+
 pub(crate) struct State {
     pub(super) display: DisplayHandle,
     pub(super) compositor: CompositorState,
@@ -184,6 +196,7 @@ pub(crate) struct State {
     pub(super) last_commit: Instant,
     pub(super) frame_seq: u64,
     pub(super) waiters: Vec<Settle>,
+    pub(super) key_scripts: std::collections::VecDeque<KeyScript>,
     pub(super) viewer: Option<Viewer>,
     pub(super) cursor: Option<Cursor>,
     pub(super) last_actor: Option<Actor>,
@@ -309,6 +322,7 @@ impl State {
             last_commit: now,
             frame_seq: 0,
             waiters: Vec::new(),
+            key_scripts: Default::default(),
             viewer,
             cursor: None,
             last_actor: None,

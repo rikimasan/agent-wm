@@ -7,6 +7,8 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
+use std::time::Duration;
+
 use crate::state::State;
 
 const CTRL: u32 = 29;
@@ -132,7 +134,7 @@ impl State {
         pointer.frame(self);
     }
 
-    fn key_event(&mut self, evdev: u32, state: KeyState) {
+    pub(crate) fn key_event(&mut self, evdev: u32, state: KeyState) {
         self.keyboard.clone().input::<(), _>(
             self,
             Keycode::new(evdev + 8),
@@ -141,17 +143,6 @@ impl State {
             self.time(),
             |_, _, _| FilterResult::Forward,
         );
-    }
-
-    fn stroke(&mut self, key: u32, modifiers: &[u32]) {
-        for &modifier in modifiers {
-            self.key_event(modifier, KeyState::Pressed);
-        }
-        self.key_event(key, KeyState::Pressed);
-        self.key_event(key, KeyState::Released);
-        for &modifier in modifiers.iter().rev() {
-            self.key_event(modifier, KeyState::Released);
-        }
     }
 
     pub(crate) fn raw_key(&mut self, evdev: u32, pressed: bool) {
@@ -165,26 +156,88 @@ impl State {
         );
         self.flush_input();
     }
+}
 
-    pub(crate) fn key(&mut self, key: &str) -> Result<(), String> {
-        let (key, modifiers) = parse_combo(key)?;
-        self.stroke(key, &modifiers);
-        Ok(())
-    }
+/// Agent keystrokes (`key`, `type`) are timed like fast human typing rather than sent all at
+/// once: a new key every `KEY_INTERVAL`, each held for `KEY_HOLD`, so neighbouring keys overlap.
+/// Clients may handle a key's press and release in one read: imv then starts its key repeat
+/// *after* handling the release and cycles images forever. A held key always releases in a
+/// later batch than its press.
+pub(crate) const KEY_INTERVAL: Duration = Duration::from_millis(5);
+pub(crate) const KEY_HOLD: Duration = Duration::from_millis(25);
 
-    pub(crate) fn type_text(&mut self, text: &str) -> Result<usize, String> {
-        let keys = text
-            .chars()
-            .map(|c| {
-                ascii_key(c)
-                    .ok_or_else(|| format!("unsupported character {c:?} in US keyboard layout"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for &(key, shift) in &keys {
-            self.stroke(key, if shift { &[SHIFT] } else { &[] });
+/// One key event at `at` after the start of a keystroke sequence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KeyStep {
+    pub(crate) at: Duration,
+    pub(crate) code: u32,
+    pub(crate) pressed: bool,
+}
+
+/// A key and the modifiers that must be down (and no others) when it is pressed.
+type Stroke = (u32, Vec<u32>);
+
+/// Lay out a sequence of keystrokes in time. Keys overlap, except that a key still down is
+/// released before it is pressed again ("tt" in "kettle"), and each press sees exactly its
+/// own modifiers ("Ab" releases Shift before b goes down). Modifiers are released last.
+pub(crate) fn plan_strokes(strokes: &[Stroke]) -> Vec<KeyStep> {
+    let mut steps = Vec::new();
+    let mut held: Vec<(u32, Duration)> = Vec::new();
+    let mut mods: Vec<u32> = Vec::new();
+    let step = |at, code, pressed| KeyStep { at, code, pressed };
+    for (i, (key, want)) in strokes.iter().enumerate() {
+        let at = KEY_INTERVAL * i as u32;
+        release_held(&mut steps, &mut held, at);
+        for &m in mods.iter().rev().filter(|m| !want.contains(m)) {
+            steps.push(step(at, m, false));
         }
-        Ok(keys.len())
+        mods.retain(|m| want.contains(m));
+        for &m in want {
+            if !mods.contains(&m) {
+                steps.push(step(at, m, true));
+                mods.push(m);
+            }
+        }
+        if let Some(pos) = held.iter().position(|&(code, _)| code == *key) {
+            held.remove(pos);
+            steps.push(step(at, *key, false));
+        }
+        steps.push(step(at, *key, true));
+        held.push((*key, at + KEY_HOLD));
     }
+    release_held(&mut steps, &mut held, Duration::MAX);
+    let end = steps.last().map_or(Duration::ZERO, |s| s.at);
+    for &m in mods.iter().rev() {
+        steps.push(step(end, m, false));
+    }
+    steps
+}
+
+fn release_held(steps: &mut Vec<KeyStep>, held: &mut Vec<(u32, Duration)>, until: Duration) {
+    held.sort_by_key(|&(_, at)| at);
+    while held.first().is_some_and(|&(_, at)| at <= until) {
+        let (code, at) = held.remove(0);
+        steps.push(KeyStep { at, code, pressed: false });
+    }
+}
+
+/// The keystrokes for a combo such as "ctrl+s" or "Return".
+pub(crate) fn plan_key(combo: &str) -> Result<Vec<KeyStep>, String> {
+    let (key, modifiers) = parse_combo(combo)?;
+    Ok(plan_strokes(&[(key, modifiers)]))
+}
+
+/// The keystrokes that type `text` on a US layout.
+pub(crate) fn plan_text(text: &str) -> Result<Vec<KeyStep>, String> {
+    let strokes = text
+        .chars()
+        .map(|c| {
+            ascii_key(c)
+                .map(|(key, shift)| (key, if shift { vec![SHIFT] } else { vec![] }))
+                .ok_or_else(|| format!("unsupported character {c:?} in US keyboard layout"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(plan_strokes(&strokes))
 }
 
 fn parse_combo(combo: &str) -> Result<(u32, Vec<u32>), String> {
@@ -312,5 +365,74 @@ mod tests {
         assert_eq!(parse_combo("Ctrl+Shift+O"), Ok((24, vec![CTRL, SHIFT])));
         assert_eq!(parse_combo("Page_Up"), Ok((104, vec![])));
         assert!(parse_combo("ctrl+").is_err());
+    }
+
+    /// Replay steps the way a keyboard would: the character each press produces, given the
+    /// modifiers down at that moment. Panics on a press of a key that is already down.
+    fn replay(steps: &[KeyStep]) -> String {
+        let mut down = std::collections::HashSet::new();
+        let mut out = String::new();
+        for s in steps {
+            if s.pressed {
+                assert!(down.insert(s.code), "pressed {} while it was down", s.code);
+                if s.code != SHIFT {
+                    let shift = down.contains(&SHIFT);
+                    let c = (' '..='~')
+                        .find(|&c| ascii_key(c) == Some((s.code, shift)))
+                        .expect("printable key");
+                    out.push(c);
+                }
+            } else {
+                assert!(down.remove(&s.code), "released {} while it was up", s.code);
+            }
+        }
+        assert!(down.is_empty(), "keys left down: {down:?}");
+        out
+    }
+
+    #[test]
+    fn typing_overlaps_keys_without_typos() {
+        for text in ["maple-42-kettle", "aAbB", "Hello, World!", "aaa", "AAbb", "~/wifi.txt"] {
+            let steps = plan_text(text).unwrap();
+            assert!(steps.windows(2).all(|w| w[0].at <= w[1].at), "{text}: out of order");
+            assert_eq!(replay(&steps), text);
+        }
+        // Neighbouring keys really overlap: k2 goes down before k1 comes up.
+        let steps = plan_text("ab").unwrap();
+        let a_up = steps.iter().find(|s| s.code == 30 && !s.pressed).unwrap().at;
+        let b_down = steps.iter().find(|s| s.code == 48 && s.pressed).unwrap().at;
+        assert!(b_down < a_up);
+    }
+
+    #[test]
+    fn a_key_is_never_released_in_the_same_batch_as_its_press() {
+        for text in ["kettle", "Right", "x"] {
+            let steps = plan_text(text).unwrap();
+            let mut pressed_at = std::collections::HashMap::new();
+            for s in &steps {
+                if s.pressed {
+                    pressed_at.insert(s.code, s.at);
+                } else if s.code != SHIFT {
+                    assert!(s.at > pressed_at[&s.code], "{text}: {s:?}");
+                }
+            }
+        }
+        let combo = plan_key("ctrl+s").unwrap();
+        assert_eq!(
+            combo,
+            vec![
+                KeyStep { at: Duration::ZERO, code: CTRL, pressed: true },
+                KeyStep { at: Duration::ZERO, code: 31, pressed: true },
+                KeyStep { at: KEY_HOLD, code: 31, pressed: false },
+                KeyStep { at: KEY_HOLD, code: CTRL, pressed: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn twenty_characters_take_a_tenth_of_a_second_and_change() {
+        let steps = plan_text("/home/agent/wifi.txt").unwrap();
+        let end = steps.last().unwrap().at;
+        assert_eq!(end, KEY_INTERVAL * 19 + KEY_HOLD);
     }
 }

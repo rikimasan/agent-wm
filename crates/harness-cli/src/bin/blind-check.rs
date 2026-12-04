@@ -846,13 +846,6 @@ fn spawn_surface_action_relay(
                                 Ok(v)
                             }
                         });
-                        if act_res.is_ok() && submit_enter {
-                            let mut enter_req = json!({ "op": "key", "key": "Return" });
-                            if force_human_actor {
-                                enter_req.as_object_mut().unwrap().insert("actor".into(), json!("human"));
-                            }
-                            let _ = ep.post_json("/act", &enter_req, 8000);
-                        }
                         push_sub(
                             &format!("wm:act:{op}"),
                             &op,
@@ -864,26 +857,59 @@ fn spawn_surface_action_relay(
                         let act_val = act_res?;
                         let spawned_window = act_val.get("pid").is_some();
 
-                        let w_start = now_ms();
-                        let w_t0 = Instant::now();
-                        let settle_req = if spawned_window {
-                            json!({ "op": "wait_settle", "afterSeq": frame_seq + 1, "requireChange": true, "quietMs": 280, "timeoutMs": 3000 })
-                        } else {
-                            json!({ "op": "wait_settle", "afterSeq": frame_seq, "requireChange": true, "quietMs": 180, "timeoutMs": 1500 })
+                        // Wait until the screen stops changing, as a person would look before acting again.
+                        let settle = |after_seq: u64, spawned: bool| {
+                            let started = now_ms();
+                            let t0 = Instant::now();
+                            let req = if spawned {
+                                json!({ "op": "wait_settle", "afterSeq": after_seq + 1, "requireChange": true, "quietMs": 280, "timeoutMs": 3000 })
+                            } else {
+                                json!({ "op": "wait_settle", "afterSeq": after_seq, "requireChange": true, "quietMs": 180, "timeoutMs": 1500 })
+                            };
+                            let res = ep.post_json("/act", &req, 8000);
+                            (res, started, t0.elapsed().as_millis() as u64)
                         };
-                        let settle_res = ep.post_json("/act", &settle_req, 8000);
-                        let settle_detail = settle_res
-                            .as_ref()
-                            .map(|v| format!("changed={} settled={}", v["changed"], v["settled"]))
-                            .unwrap_or_else(|e| e.clone());
-                        push_sub(
-                            "wm:wait_settle",
-                            "wait_settle",
-                            settle_detail,
-                            w_start,
-                            w_t0.elapsed().as_millis() as u64,
-                            settle_res.is_ok(),
-                        );
+                        let (settle_res, w_start, w_ms) = settle(frame_seq, spawned_window);
+                        let settle_detail = |res: &Result<Value, String>| {
+                            res.as_ref()
+                                .map(|v| format!("changed={} settled={}", v["changed"], v["settled"]))
+                                .unwrap_or_else(|e| e.clone())
+                        };
+                        push_sub("wm:wait_settle", "wait_settle", settle_detail(&settle_res), w_start, w_ms, settle_res.is_ok());
+
+                        // `type --enter`: Return only once the typed text has settled. Sent at once, some
+                        // fields ignore it (GTK's Save As name field drops a Return < ~100 ms after typing).
+                        if submit_enter {
+                            let after_seq = settle_res
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| v.get("frameSeq").and_then(|s| s.as_u64()))
+                                .unwrap_or(frame_seq);
+                            let mut enter_req = json!({ "op": "key", "key": "Return" });
+                            if force_human_actor {
+                                enter_req.as_object_mut().unwrap().insert("actor".into(), json!("human"));
+                            }
+                            let e_start = now_ms();
+                            let e_t0 = Instant::now();
+                            let enter_res = ep.post_json("/act", &enter_req, 8000).and_then(|v| {
+                                if v.get("ok").and_then(|o| o.as_bool()) == Some(false) {
+                                    Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("action failed").to_string())
+                                } else {
+                                    Ok(v)
+                                }
+                            });
+                            push_sub(
+                                "wm:act:key",
+                                "key",
+                                enter_req.to_string(),
+                                e_start,
+                                e_t0.elapsed().as_millis() as u64,
+                                enter_res.is_ok(),
+                            );
+                            enter_res?;
+                            let (res, start, ms) = settle(after_seq, false);
+                            push_sub("wm:wait_settle", "wait_settle", settle_detail(&res), start, ms, res.is_ok());
+                        }
                     }
                     let c_start = now_ms();
                     let c_t0 = Instant::now();

@@ -6,6 +6,7 @@ use std::{
 
 use serde_json::{json, Value};
 use smithay::{
+    backend::input::KeyState,
     desktop::{PopupGrab, PopupUngrabStrategy},
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -22,13 +23,24 @@ use harness_core::now_ms;
 
 use crate::{
     drawer::NATIVE_DRAWER_ID,
+    input,
     layout::{LayoutMode, WindowMeta, TOP_BAR_HEIGHT},
     render,
     rpc::{self, Actor, Operation, Reply, ReplySender, Request},
     viewer::Click,
 };
 
-use super::{signal_group, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL};
+use super::{
+    signal_group, KeyScript, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL,
+};
+
+/// How a `type`/`key` request is carried out.
+enum Keyboard {
+    /// Handled by the compositor itself (menu text, compositor shortcuts).
+    Done(Value),
+    /// Keystrokes for the focused client, then this reply.
+    Script(Vec<input::KeyStep>, Value),
+}
 
 impl State {
     pub(super) fn is_tiled(&self) -> bool {
@@ -271,6 +283,30 @@ impl State {
                 }
                 Err(error) => Err(error),
             },
+            op @ (Operation::Type { .. } | Operation::Key { .. }) => {
+                let span = if matches!(op, Operation::Type { .. }) { "type" } else { "key" };
+                let start_ms = now_ms();
+                match self.keyboard_op(op) {
+                    Ok(Keyboard::Done(payload)) => Ok(payload),
+                    Ok(Keyboard::Script(steps, payload)) => {
+                        self.key_scripts.push_back(KeyScript {
+                            id,
+                            response,
+                            steps: steps.into(),
+                            started: None,
+                            start_ms,
+                            span,
+                            payload,
+                        });
+                        self.drive_keys();
+                        return;
+                    }
+                    Err(error) => {
+                        self.record_wm_span(&format!("wm:{span}"), span, error.to_string(), start_ms, 0, false);
+                        Err(error)
+                    }
+                }
+            }
             Operation::Shutdown => {
                 self.shutdown_started = Some(Instant::now());
                 self.shutdown_delivered = response.send(Reply::Shutdown).is_err();
@@ -525,27 +561,6 @@ impl State {
                 let (wx, wy) = self.resolve_point(window_id, x, y)?;
                 self.scroll(wx, wy, dx, dy);
             }
-            Operation::Type { text } => {
-                if self.palette.open {
-                    self.palette.push_text(&text);
-                    self.frame_changed();
-                    return Ok(json!({ "paletteQuery": self.palette.query }));
-                }
-                let chars = self.type_text(&text)?;
-                if let Some(wid) = self.focused {
-                    self.pending_input.insert(wid, (now_ms(), Instant::now(), "type"));
-                }
-                return Ok(json!({ "chars": chars }));
-            }
-            Operation::Key { key } => {
-                if let Some(res) = self.try_wm_key_combo(&key)? {
-                    return Ok(res);
-                }
-                self.key(&key)?;
-                if let Some(wid) = self.focused {
-                    self.pending_input.insert(wid, (now_ms(), Instant::now(), "key"));
-                }
-            }
             Operation::RawKey { code, pressed } => {
                 if let Some(res) = self.try_wm_raw_key(code, pressed)? {
                     return Ok(res);
@@ -604,11 +619,87 @@ impl State {
                     .collect(),
                 Arc::from(text),
             ),
-            Operation::WaitSettle { .. } | Operation::ClipboardGet | Operation::Shutdown => {
+            Operation::WaitSettle { .. }
+            | Operation::ClipboardGet
+            | Operation::Shutdown
+            | Operation::Type { .. }
+            | Operation::Key { .. } => {
                 unreachable!()
             }
         }
         Ok(json!({}))
+    }
+
+    /// `type` and `key`: handled at once by the menu or a compositor shortcut, otherwise
+    /// planned as timed keystrokes for the focused client.
+    fn keyboard_op(&mut self, op: Operation) -> crate::Result<Keyboard> {
+        let (steps, payload, label) = match op {
+            Operation::Type { text } => {
+                if self.palette.open {
+                    self.palette.push_text(&text);
+                    self.frame_changed();
+                    return Ok(Keyboard::Done(json!({ "paletteQuery": self.palette.query })));
+                }
+                let steps = input::plan_text(&text)?;
+                (steps, json!({ "chars": text.chars().count() }), "type")
+            }
+            Operation::Key { key } => {
+                if let Some(res) = self.try_wm_key_combo(&key)? {
+                    return Ok(Keyboard::Done(res));
+                }
+                (input::plan_key(&key)?, json!({}), "key")
+            }
+            _ => unreachable!(),
+        };
+        if let Some(wid) = self.focused {
+            self.pending_input.insert(wid, (now_ms(), Instant::now(), label));
+        }
+        Ok(Keyboard::Script(steps, payload))
+    }
+
+    /// Send the keystrokes that are due, one batch per moment, and reply to each finished
+    /// `type`/`key` request. Requests play one after another, in arrival order.
+    pub(super) fn drive_keys(&mut self) {
+        let exiting = self.shutdown_started.is_some();
+        while let Some(script) = self.key_scripts.front_mut() {
+            let elapsed = script.started.get_or_insert_with(Instant::now).elapsed();
+            let mut due = Vec::new();
+            while let Some(step) = script.steps.front() {
+                if step.at > elapsed && !exiting {
+                    break;
+                }
+                due.push(*step);
+                script.steps.pop_front();
+            }
+            let finished = script.steps.is_empty();
+            for step in &due {
+                let state = if step.pressed { KeyState::Pressed } else { KeyState::Released };
+                self.key_event(step.code, state);
+            }
+            if !due.is_empty() {
+                self.flush_input();
+            }
+            if !finished {
+                return;
+            }
+            let script = self.key_scripts.pop_front().unwrap();
+            let dur_ms = now_ms().saturating_sub(script.start_ms);
+            let detail = script.payload.to_string();
+            self.record_wm_span(&format!("wm:{}", script.span), script.span, detail, script.start_ms, dur_ms, true);
+            let _ = script
+                .response
+                .send(Reply::Value(rpc::success(script.id, script.payload)));
+        }
+    }
+
+    /// Time until the next keystroke is due.
+    fn next_key_due(&self) -> Duration {
+        self.key_scripts.front().map_or(Duration::MAX, |script| {
+            let (Some(started), Some(step)) = (script.started, script.steps.front()) else {
+                return Duration::ZERO;
+            };
+            step.at.saturating_sub(started.elapsed())
+        })
     }
 
     pub(crate) fn shutdown_delivered(&mut self) {
@@ -631,6 +722,7 @@ impl State {
         } else {
             Duration::MAX
         };
+        due = due.min(self.next_key_due());
         for waiter in &self.waiters {
             due = due.min(
                 waiter
@@ -649,6 +741,7 @@ impl State {
     }
 
     pub(crate) fn tick(&mut self) {
+        self.drive_keys();
         let now = Instant::now();
         let quiet_for = now.duration_since(self.last_commit);
         for waiter in std::mem::take(&mut self.waiters) {
