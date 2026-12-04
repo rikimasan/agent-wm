@@ -193,6 +193,9 @@ pub(crate) struct State {
     pub(super) start: Instant,
     pub(super) last_commit: Instant,
     pub(super) frame_seq: u64,
+    /// The `frame_seq` of the frame viewers and screenshots currently get. Settling waits for it
+    /// to catch up, so a screenshot after an action shows that action.
+    pub(super) published_seq: u64,
     pub(super) waiters: Vec<Settle>,
     pub(super) key_scripts: std::collections::VecDeque<KeyScript>,
     pub(super) viewer: Option<Viewer>,
@@ -320,6 +323,7 @@ impl State {
             start: now,
             last_commit: now,
             frame_seq: 0,
+            published_seq: 0,
             waiters: Vec::new(),
             key_scripts: Default::default(),
             viewer,

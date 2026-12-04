@@ -723,13 +723,16 @@ impl State {
             Duration::MAX
         };
         due = due.min(self.next_key_due());
+        // A waiter can't settle before the latest frame is published; the viewer refresh above
+        // already wakes the loop for that.
+        let published = self.viewer.is_none() || self.published_seq == self.frame_seq;
         for waiter in &self.waiters {
             due = due.min(
                 waiter
                     .timeout
                     .saturating_sub(now.duration_since(waiter.started)),
             );
-            if !waiter.require_change || self.frame_seq > waiter.after_seq {
+            if published && (!waiter.require_change || self.frame_seq > waiter.after_seq) {
                 due = due.min(
                     waiter
                         .quiet
@@ -744,9 +747,13 @@ impl State {
         self.drive_keys();
         let now = Instant::now();
         let quiet_for = now.duration_since(self.last_commit);
+        // What screenshots show: the published frame, or with no viewer, the state itself.
+        let shown = if self.viewer.is_some() { self.published_seq } else { self.frame_seq };
         for waiter in std::mem::take(&mut self.waiters) {
-            let changed = self.frame_seq > waiter.after_seq;
-            let settled = quiet_for >= waiter.quiet && (changed || !waiter.require_change);
+            let changed = shown > waiter.after_seq;
+            let settled = quiet_for >= waiter.quiet
+                && (changed || !waiter.require_change)
+                && shown == self.frame_seq;
             let elapsed = now.duration_since(waiter.started);
             if settled || elapsed >= waiter.timeout || self.should_exit() {
                 let _ = waiter.response.send(Reply::Value(rpc::success(

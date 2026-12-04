@@ -332,6 +332,7 @@ impl State {
     }
 
     fn publish_viewer(&mut self, png: Vec<u8>, width: u32, height: u32, rgba: Vec<u8>) {
+        self.published_seq = self.frame_seq;
         self.sync_surface_cache();
         if let Some(viewer) = &self.viewer {
             viewer.publish(
