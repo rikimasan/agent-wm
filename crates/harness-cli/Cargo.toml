@@ -2,7 +2,7 @@
 name = "harness-cli"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.100"
 publish = false
 
 [dependencies]

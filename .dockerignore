@@ -1,6 +1,7 @@
 # Keep Docker build context lean when building `sandbox/Dockerfile` from repo root
 *
 !Cargo.toml
+!Cargo.lock
 !crates/
 !crates/**
 !wm/

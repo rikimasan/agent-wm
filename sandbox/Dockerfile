@@ -29,7 +29,8 @@ RUN python3 -m venv --copies /usr/libexec/colab-cli \
     && chmod +x /usr/libexec/colab-cli/colab-wrapper
 
 # Stage 1c: build headless Smithay Wayland compositor (`agent-wm`) + `harness-core`
-FROM rust:1.85-slim-bookworm AS wm-builder
+# Same Rust as rust-toolchain.toml.
+FROM rust:1.100-slim-bookworm AS wm-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
@@ -39,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY Cargo.toml /src/Cargo.toml
+COPY Cargo.toml Cargo.lock /src/
 COPY crates/ /src/crates/
 COPY wm/ /src/wm/
 # Files compiled into the binaries with include_str! (viewer sources, agent rules, pi extension).
@@ -47,8 +48,8 @@ COPY macos/ /src/macos/
 COPY src/rules/ /src/src/rules/
 COPY extensions/ /src/extensions/
 # All targets: agent-wm is a bin crate, so `--lib` alone never ran its unit tests.
-RUN CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo test --workspace \
-    && CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo build --release -p agent-wm -p harness-cli \
+RUN cargo test --locked --workspace \
+    && cargo build --locked --release -p agent-wm -p harness-cli \
     && strip /src/target/release/agent-wm /src/target/release/agent-wm-view /src/target/release/harness-hook /src/target/release/data-probe /src/target/release/agent-harness /src/target/release/blind-check
 
 # Stage 2: clean blank-slate Debian devbox with passwordless sudo and zero preinstalled language/DB toolchains
