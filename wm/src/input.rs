@@ -281,6 +281,26 @@ fn named_key(name: &str) -> Option<(u32, bool)> {
     if name.len() == 1 {
         return ascii_key(name.chars().next()?);
     }
+    // Standard keysym names for symbol keys ("ctrl+plus" to zoom, "ctrl+minus").
+    let symbol = match name.to_ascii_lowercase().as_str() {
+        "plus" => Some('+'),
+        "minus" => Some('-'),
+        "equal" | "equals" => Some('='),
+        "comma" => Some(','),
+        "period" => Some('.'),
+        "slash" => Some('/'),
+        "backslash" => Some('\\'),
+        "semicolon" => Some(';'),
+        "apostrophe" => Some('\''),
+        "grave" => Some('`'),
+        "bracketleft" => Some('['),
+        "bracketright" => Some(']'),
+        "asterisk" => Some('*'),
+        _ => None,
+    };
+    if let Some(c) = symbol {
+        return ascii_key(c);
+    }
     let key = match name.to_ascii_lowercase().as_str() {
         "enter" | "return" => 28,
         "tab" => 15,
@@ -364,6 +384,9 @@ mod tests {
         assert_eq!(parse_combo("Ctrl+H"), Ok((35, vec![CTRL])));
         assert_eq!(parse_combo("Ctrl+Shift+O"), Ok((24, vec![CTRL, SHIFT])));
         assert_eq!(parse_combo("Page_Up"), Ok((104, vec![])));
+        assert_eq!(parse_combo("ctrl+plus"), Ok((13, vec![CTRL, SHIFT])));
+        assert_eq!(parse_combo("ctrl+equal"), Ok((13, vec![CTRL])));
+        assert_eq!(parse_combo("ctrl+minus"), Ok((12, vec![CTRL])));
         assert!(parse_combo("ctrl+").is_err());
     }
 
