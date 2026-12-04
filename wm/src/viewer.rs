@@ -220,9 +220,29 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
                         .and_then(|v| v.parse::<u32>().ok())
                         .filter(|&w| w >= 160)
                 });
+                // `crop=x,y,w,h` (frame pixels): that region at full resolution, for a closer look
+                // than a downscaled screenshot gives.
+                let crop: Option<[u32; 4]> = query
+                    .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("crop=")))
+                    .and_then(|v| {
+                        let n: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                        (n.len() == 4 && n[2] > 0 && n[3] > 0).then(|| [n[0], n[1], n[2], n[3]])
+                    });
                 let png = {
                     let s = shared.snapshot.lock().unwrap();
-                    if let Some(mw) = max_w.filter(|&mw| s.frame_width > mw && s.frame_height > 0 && !s.frame_rgba.is_empty()) {
+                    if let Some([cx, cy, cw, ch]) = crop.filter(|_| !s.frame_rgba.is_empty()) {
+                        let (x0, y0) = (cx.min(s.frame_width - 1), cy.min(s.frame_height - 1));
+                        let (w, h) = (cw.min(s.frame_width - x0), ch.min(s.frame_height - y0));
+                        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                        for row in y0..y0 + h {
+                            let start = ((row * s.frame_width + x0) * 4) as usize;
+                            rgba.extend_from_slice(&s.frame_rgba[start..start + (w * 4) as usize]);
+                        }
+                        crate::render::Frame { width: w, height: h, rgba }
+                            .png()
+                            .map(Arc::<[u8]>::from)
+                            .unwrap_or_else(|_| s.png.clone())
+                    } else if let Some(mw) = max_w.filter(|&mw| s.frame_width > mw && s.frame_height > 0 && !s.frame_rgba.is_empty()) {
                         let out_h = ((u64::from(s.frame_height) * u64::from(mw) + u64::from(s.frame_width) / 2)
                             / u64::from(s.frame_width))
                             .max(1) as u32;

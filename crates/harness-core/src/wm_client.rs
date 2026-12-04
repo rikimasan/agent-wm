@@ -1133,6 +1133,7 @@ pub fn parse_action(action: &str, args: &[String]) -> Result<Value, String> {
         "resize" => &["windowId", "width", "height"],
         "layout" => &["mode"],
         "wait" => &["ms"],
+        "zoom" => &["x", "y", "w", "h"],
         _ => return Err(format!("Unknown workspace action: {action}")),
     };
     let mut submit_enter = false;

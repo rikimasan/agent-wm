@@ -431,13 +431,14 @@ impl Drop for FileServer {
     }
 }
 
-const WM_ACT_USAGE: &str = "wm-act look | click <x> <y> | double-click <x> <y> | right-click <x> <y> | move <x> <y> | drag <x1> <y1> <x2> <y2> | type \"<text>\" [--enter] | key <combo> | scroll <x> <y> <dy> [dx] | wait [ms]   (clicks/drags take --mods ctrl|shift|alt|super, e.g. --mods ctrl; type enters text literally, use key Return for a new line; x/y are pixels in ./screen.png, whose size every reply gives as screenSize)";
+const WM_ACT_USAGE: &str = "wm-act look | click <x> <y> | double-click <x> <y> | right-click <x> <y> | move <x> <y> | drag <x1> <y1> <x2> <y2> | type \"<text>\" [--enter] | key <combo> | scroll <x> <y> <dy> [dx] | wait [ms] | zoom <x> <y> <w> <h>   (zoom saves that part of the screen at full resolution as ./zoom.png; clicks/drags take --mods ctrl|shift|alt|super, e.g. --mods ctrl; type enters text literally, use key Return for a new line; x/y are pixels in ./screen.png, whose size every reply gives as screenSize)";
 
 /// Ops the blind actor may use: only what a person at the screen can do (see, point, type).
 /// Compositor introspection/control (`windows`, `status`, `focus`/`close`/`resize` by id,
 /// `layout`, ...) would let the actor bypass the UI it is supposed to be testing.
-const ACTOR_OPS: [&str; 10] = [
+const ACTOR_OPS: [&str; 11] = [
     "look", "click", "double-click", "right-click", "move", "drag", "scroll", "type", "key", "wait",
+    "zoom",
 ];
 
 const SURFACE_FRAME_MAX_W: u32 = 960;
@@ -546,6 +547,7 @@ fn sanitize_actor_request(req: &Value) -> Result<Value, String> {
         "type" => ("type", &["text", "submit"]),
         "key" => ("key", &["key"]),
         "wait" => ("wait", &["ms"]),
+        "zoom" => ("zoom", &["x", "y", "w", "h"]),
         other => return Err(format!("action {other:?} is not available")),
     };
     if req.get("op").and_then(|v| v.as_str()) != Some(op) {
@@ -557,6 +559,7 @@ fn sanitize_actor_request(req: &Value) -> Result<Value, String> {
         let Some(v) = req.get(f) else { continue };
         let ok = match f {
             "x" | "y" | "x1" | "y1" | "x2" | "y2" | "dx" | "dy" => v.as_f64().is_some_and(f64::is_finite),
+            "w" | "h" => v.as_f64().is_some_and(|n| n.is_finite() && n >= 1.0),
             "count" => v.as_u64().is_some_and(|n| (1..=3).contains(&n)),
             "ms" => v.as_u64().is_some(),
             "button" => matches!(v.as_str(), Some("left" | "right" | "middle")),
@@ -862,6 +865,28 @@ fn spawn_surface_action_relay(
 
                 let reply = (|| -> Result<Value, String> {
                     sanitized?;
+                    if op == "zoom" {
+                        // A closer look, like leaning in: the region at full resolution. Looking
+                        // changes nothing, so no settle and no new screen.png.
+                        let st = ep.get_json("/state.json", 8000)?;
+                        let wm_w = st.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let wm_h = st.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let (sx, sy) = if screen_size.0 > 0 && screen_size.1 > 0 && wm_w > 0.0 {
+                            (wm_w / f64::from(screen_size.0), wm_h / f64::from(screen_size.1))
+                        } else {
+                            (1.0, 1.0)
+                        };
+                        let n = |k: &str| req.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+                        let region = [n("x") * sx, n("y") * sy, n("w") * sx, n("h") * sy].map(|v| v.round() as u32);
+                        let png = ep.get_bytes(
+                            &format!("/frame.png?crop={},{},{},{}", region[0], region[1], region[2], region[3]),
+                            12_000,
+                        )?;
+                        let size = png_dimensions(&png).unwrap_or((0, 0));
+                        fs::write(iso_dir.join("zoom.png"), &png).map_err(|e| e.to_string())?;
+                        let _ = fs::write(frames_dir.join(format!("{seq:03}-zoom.png")), &png);
+                        return Ok(json!({ "ok": true, "zoom": "./zoom.png", "zoomSize": format!("{}x{}", size.0, size.1) }));
+                    }
                     if op == "wait" {
                         let ms = req.get("ms").and_then(|v| v.as_u64()).unwrap_or(180);
                         thread::sleep(Duration::from_millis(ms));
