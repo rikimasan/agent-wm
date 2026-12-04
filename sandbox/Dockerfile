@@ -136,6 +136,14 @@ RUN printf '#!/bin/bash\nif timeout 0.2 bash -c "</dev/tcp/host.docker.internal/
     && chmod +x /usr/local/bin/apt-proxy-detect \
     && printf 'Acquire::http::Proxy-Auto-Detect "/usr/local/bin/apt-proxy-detect";\n' > /etc/apt/apt.conf.d/01proxy
 
+# App store ("Software" in the Menu) so people and agents can install apps the usual way. The
+# last apt step, and it keeps the package lists: both the store and `sudo apt install` need them.
+# PackageKit starts on demand over the system bus that agent-wm-session brings up.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gnome-software packagekit appstream polkitd \
+    && appstreamcli refresh --force
+COPY sandbox/desktop/49-desktop-user-installs.rules /etc/polkit-1/rules.d/49-desktop-user-installs.rules
+
 # Realistic non-root user with passwordless sudo to install any toolchain/DB freely
 RUN groupadd -g 1000 agent \
     && useradd -m -u 1000 -g 1000 -s /bin/bash agent \

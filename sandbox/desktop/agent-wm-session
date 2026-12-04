@@ -1,5 +1,8 @@
 #!/bin/sh
-# The container's desktop session: a D-Bus session bus that the compositor and every app it starts
-# inherit, as on any Linux desktop (settings saved through dconf, thumbnails from tumbler, ...).
-# A WM started inside a native Linux session already has a bus and runs `agent-wm` directly.
+# The container's desktop session. A desktop relies on a system bus and polkit (the app store
+# installs through PackageKit, which starts on demand over the system bus) and on a session bus
+# that the compositor and every app it starts inherit (settings saved through dconf, thumbnails
+# from tumbler, ...). A native Linux session already has all of these and runs `agent-wm` directly.
+sudo -n sh -c 'mkdir -p /run/dbus && dbus-daemon --system --fork && (/usr/lib/polkit-1/polkitd --no-debug >/dev/null 2>&1 &)' \
+  || echo "agent-wm-session: system services unavailable; installing apps from Software won't work" >&2
 exec dbus-run-session -- agent-wm "$@"

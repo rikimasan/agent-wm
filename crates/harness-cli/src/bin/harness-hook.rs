@@ -250,7 +250,8 @@ fn run_session_start(args: &[String]) {
             .status()
             .is_ok_and(|s| s.success());
     if can_install {
-        lines.push("- Installing software is allowed: `sudo apt install <package>` (no password)".into());
+        let store = if which_exists("gnome-software") { "the Software app or " } else { "" };
+        lines.push(format!("- Installing software is allowed: {store}`sudo apt install <package>` (no password)"));
     }
     let wb_snap = render_shared_tools_index(&wb, None);
     if !wb_snap.is_empty() {
