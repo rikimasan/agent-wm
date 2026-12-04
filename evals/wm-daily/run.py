@@ -2,7 +2,9 @@
 """Run a suite of desktop workflows: fresh agent-wm per workflow, blind actor, deterministic verify.
 
 Usage: run.py [--suite DIR] [--runtime codex[,claude,agy]] [--model gpt-6.1-terra] [--only id,id]
-              [--port 8088] [--name default]
+              [--port 8088] [--name default] [--repeat N] [--no-zoom]
+--repeat runs each workflow N times and reports medians and spread; --no-zoom hides wm-act zoom
+from the actor, for comparing runs with and without it.
 Several runtimes run in parallel, each on its own desktop (workspace eval-<runtime>, port 8088+i).
 A suite is a folder with workflows.json, fixtures.sh, verify.py and optionally assets/ (copied into
 the desktop at /tmp/fixture-assets before fixtures.sh runs). The default suite is this folder
@@ -52,6 +54,8 @@ def main():
     ap.add_argument("--port", type=int, default=8088)
     ap.add_argument("--suite", default=HERE)
     ap.add_argument("--name", default="default")
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--no-zoom", action="store_true")
     a = ap.parse_args()
     suite = os.path.abspath(a.suite)
     runtimes = [r for r in a.runtime.split(",") if r]
@@ -60,7 +64,7 @@ def main():
     spec = json.load(open(os.path.join(suite, "workflows.json")))
     only = set(filter(None, a.only.split(",")))
     rows = []
-    for wf in spec["workflows"]:
+    for wf, rep_i in [(wf, i) for wf in spec["workflows"] for i in range(a.repeat)]:
         if only and wf["id"] not in only:
             continue
         fresh_wm(a.port, suite, a.name)
@@ -70,6 +74,8 @@ def main():
             cmd += ["--verify-cmd", f"python3 {os.path.join(suite, 'verify.py')} {wf['id']}"]
         if a.model:
             cmd += ["--model", a.model]
+        if a.no_zoom:
+            cmd += ["--no-zoom"]
         # The suite's verify.py finds this run's desktop by name.
         r = sh(cmd, timeout=900, env={**os.environ, "AGENT_WM_NAME": a.name})
         raw = r.stdout
@@ -93,6 +99,8 @@ def main():
             "timedOut": d.get("timedOut"),
             "model": d.get("model"),
             "trace": (d.get("trace") or {}).get("flamegraphPath"),
+            "zooms": sum(1 for x in ((d.get("surface") or {}).get("actionLog") or []) if x.get("op") == "zoom"),
+            "rep": rep_i + 1,
         })
         print(json.dumps(rows[-1]), flush=True)
     sh([AH, "wm", "down", "--name", a.name])  # the last workflow's agent-wm
@@ -100,14 +108,31 @@ def main():
     out_dir = (os.path.join(ROOT, "evals", "results", os.path.basename(suite)) if inside_repo
                else os.path.join(suite, "results"))
     os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{a.runtime}.json")
-    json.dump({"runtime": a.runtime, "rows": rows}, open(out, "w"), indent=2)
-    print(f"\n{'workflow':14} {'verified':8} {'acts':4} {'calls':5} {'tokens':>8} {'sec':>5}")
-    for x in rows:
-        if "error" in x:
-            print(f"{x['id']:14} ERROR {x['error'][:80]}"); continue
-        print(f"{x['id']:14} {str(x['verified']):8} {str(x['actions']):4} {str(x['apiCalls']):5} {str(x['totalTokens']):>8} {round((x['elapsedMs'] or 0)/1000):>5}")
+    arm = "nozoom" if a.no_zoom else "zoom"
+    out = os.path.join(out_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{a.runtime}-{arm}.json")
+    json.dump({"runtime": a.runtime, "arm": arm, "repeat": a.repeat, "rows": rows}, open(out, "w"), indent=2)
+    print_summary(rows)
     print("saved", out)
+
+
+def print_summary(rows):
+    """Per workflow: passes, median time and tokens (with min-max when repeated), zooms used."""
+    import statistics
+    print(f"\n{'workflow':17} {'pass':>5} {'sec (min-max)':>15} {'tokens (min-max)':>22} {'zooms':>6}")
+    by_id = {}
+    for x in rows:
+        by_id.setdefault(x["id"], []).append(x)
+    for wid, xs in by_id.items():
+        ok = [x for x in xs if "error" not in x]
+        if not ok:
+            print(f"{wid:17} ERROR {xs[0]['error'][:80]}"); continue
+        secs = [round((x["elapsedMs"] or 0) / 1000) for x in ok]
+        toks = [round((x["totalTokens"] or 0) / 1000) for x in ok]
+        checked = [x for x in ok if x["verified"] is not None]
+        passed = f"{sum(1 for x in checked if x['verified'])}/{len(checked)}" if checked else "-"
+        sec = f"{statistics.median(secs):.0f} ({min(secs)}-{max(secs)})"
+        tok = f"{statistics.median(toks):.0f}k ({min(toks)}-{max(toks)}k)"
+        print(f"{wid:17} {passed:>5} {sec:>15} {tok:>22} {sum(x['zooms'] for x in ok):>6}")
 
 
 def run_parallel(a, runtimes):
@@ -115,7 +140,10 @@ def run_parallel(a, runtimes):
     procs = []
     for i, rt in enumerate(runtimes):
         args = [sys.executable, os.path.abspath(__file__), "--suite", a.suite, "--runtime", rt,
-                "--name", f"eval-{rt}", "--port", str(a.port + i)]
+                "--name", f"eval-{rt}" + ("-nozoom" if a.no_zoom else ""), "--port", str(a.port + i),
+                "--repeat", str(a.repeat)]
+        if a.no_zoom:
+            args += ["--no-zoom"]
         if a.only:
             args += ["--only", a.only]
         if a.model:
@@ -124,7 +152,7 @@ def run_parallel(a, runtimes):
     failed = 0
     for rt, p in procs:
         out, _ = p.communicate()
-        table = out[out.find("\nworkflow"):] if "\nworkflow" in out else out[-2000:]
+        table = out[out.rfind("\nworkflow"):] if "\nworkflow" in out else out[-2000:]
         print(f"=== {rt}{table}")
         failed += p.returncode != 0
     sys.exit(1 if failed else 0)

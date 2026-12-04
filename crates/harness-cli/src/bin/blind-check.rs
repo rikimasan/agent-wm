@@ -156,6 +156,7 @@ Options:
   --timeout <sec>       Max wall-clock seconds (default: 180)
   --viewport <WxH>      Viewport for surface mode (default: 1280x800)
   --terminal            Run the surface command inside the foot terminal
+  --no-zoom             Hide wm-act zoom from the actor (to compare runs with and without it)
   --view-port <port>    Serve a live surface viewer on the requested port
   --verify-cmd <cmd>    Deterministic post-trial verification command (sets exit code 1 on failure)
   --optimal-steps <N>   Baseline step count for computing efficiencyRatio
@@ -433,6 +434,20 @@ impl Drop for FileServer {
 
 const WM_ACT_USAGE: &str = "wm-act look | click <x> <y> | double-click <x> <y> | right-click <x> <y> | move <x> <y> | drag <x1> <y1> <x2> <y2> | type \"<text>\" [--enter] | key <combo> | scroll <x> <y> <dy> [dx] | wait [ms] | zoom <x> <y> <w> <h>   (zoom saves that part of the screen at full resolution as ./zoom.png; clicks/drags take --mods ctrl|shift|alt|super, e.g. --mods ctrl; type enters text literally, use key Return for a new line; x/y are pixels in ./screen.png, whose size every reply gives as screenSize)";
 
+/// The wm-act usage line; without `zoom` when a trial hides it (`--no-zoom`, for comparisons).
+fn wm_act_usage(zoom: bool) -> String {
+    if zoom {
+        WM_ACT_USAGE.to_string()
+    } else {
+        WM_ACT_USAGE
+            .replace(" | zoom <x> <y> <w> <h>", "")
+            .replace("zoom saves that part of the screen at full resolution as ./zoom.png; ", "")
+    }
+}
+
+/// Set in the actor's wm-act wrapper when the trial hides `zoom`.
+const NO_ZOOM_ENV: &str = "WM_ACT_NO_ZOOM";
+
 /// Ops the blind actor may use: only what a person at the screen can do (see, point, type).
 /// Compositor introspection/control (`windows`, `status`, `focus`/`close`/`resize` by id,
 /// `layout`, ...) would let the actor bypass the UI it is supposed to be testing.
@@ -488,14 +503,16 @@ fn run_wm_act_client(args: &[String]) -> ! {
     let relay = PathBuf::from(&args[0]).join(RELAY_DIR);
     let op = &args[1];
     let rest = &args[2..];
-    if !ACTOR_OPS.contains(&op.as_str()) {
-        eprintln!("Unknown action: {op}\n{WM_ACT_USAGE}");
+    let zoom = env::var_os(NO_ZOOM_ENV).is_none();
+    let usage = wm_act_usage(zoom);
+    if !ACTOR_OPS.contains(&op.as_str()) || (op == "zoom" && !zoom) {
+        eprintln!("Unknown action: {op}\n{usage}");
         process::exit(2);
     }
     let action = match parse_action(op, rest) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("{e}\n{WM_ACT_USAGE}");
+            eprintln!("{e}\n{usage}");
             process::exit(2);
         }
     };
@@ -581,8 +598,9 @@ fn sanitize_actor_request(req: &Value) -> Result<Value, String> {
 
 /// The actor's `wm-act` command. It runs inside the actor's container, where the workspace is
 /// mounted at `/workspace` and the image ships the same `blind-check` binary.
-fn write_wm_act_wrapper(bin_dir: &Path) -> Result<(), String> {
-    let script = format!("#!/bin/sh\nexec /usr/local/bin/blind-check wm-act {ACTOR_WORKSPACE} \"$@\"\n");
+fn write_wm_act_wrapper(bin_dir: &Path, zoom: bool) -> Result<(), String> {
+    let env = if zoom { String::new() } else { format!("{NO_ZOOM_ENV}=1 ") };
+    let script = format!("#!/bin/sh\n{env}exec /usr/local/bin/blind-check wm-act {ACTOR_WORKSPACE} \"$@\"\n");
     let dst = bin_dir.join("wm-act");
     fs::write(&dst, script).map_err(|e| format!("write wm-act: {e}"))?;
     fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).map_err(|e| format!("chmod wm-act: {e}"))?;
@@ -800,6 +818,7 @@ fn spawn_surface_action_relay(
     force_human_actor: bool,
     initial_screen_size: (u32, u32),
     frames_dir: PathBuf,
+    allow_zoom: bool,
 ) -> thread::JoinHandle<()> {
     let relay = iso_dir.join(RELAY_DIR);
     let _ = fs::create_dir_all(&relay);
@@ -865,6 +884,9 @@ fn spawn_surface_action_relay(
 
                 let reply = (|| -> Result<Value, String> {
                     sanitized?;
+                    if op == "zoom" && !allow_zoom {
+                        return Err("action \"zoom\" is not available".into());
+                    }
                     if op == "zoom" {
                         // A closer look, like leaning in: the region at full resolution. Looking
                         // changes nothing, so no settle and no new screen.png.
@@ -1067,6 +1089,7 @@ impl SurfaceDriver {
         viewport: &str,
         terminal: bool,
         view_port: u16,
+        allow_zoom: bool,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let action_log = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -1091,6 +1114,7 @@ impl SurfaceDriver {
                 true,
                 dim,
                 frames_dir.clone(),
+                allow_zoom,
             );
             return Ok(Self {
                 frames_dir,
@@ -1256,6 +1280,7 @@ impl SurfaceDriver {
             false,
             dim,
             frames_dir.clone(),
+            allow_zoom,
         );
 
         Ok(Self {
@@ -1665,6 +1690,7 @@ fn main() {
     let mut files: Vec<String> = Vec::new();
     let mut cmd_path = String::new();
     let mut terminal = false;
+    let mut allow_zoom = true;
     let mut view_port: u16 = 0;
     let mut fixtures_dir = String::new();
     let mut url = String::new();
@@ -1695,6 +1721,7 @@ fn main() {
         match a {
             "--cmd" => cmd_path = next_val(&mut i, a),
             "--terminal" => terminal = true,
+            "--no-zoom" => allow_zoom = false,
             "--view-port" => {
                 let v = next_val(&mut i, a);
                 view_port = v.parse::<u16>().unwrap_or_else(|_| {
@@ -1841,7 +1868,7 @@ fn main() {
             "Act as a real, zero-context external user trying out the software in `./app` for the first time.\n1. Interact ONLY through the public surface.\n2. Run 3–6 focused commands covering normal usage, boundary inputs, and invalid arguments.\n3. Record only failures you ACTUALLY REPRODUCED with exact `reproCommand` and `observed` output.\n4. Work ONLY inside `./app` and this workspace.\n\n--- BEGIN SURFACE_BRIEF.md ---\n{brief}\n--- END SURFACE_BRIEF.md ---"
         )
     } else {
-        if let Err(e) = write_wm_act_wrapper(&bin_dir) {
+        if let Err(e) = write_wm_act_wrapper(&bin_dir, allow_zoom) {
             let _ = fs::remove_dir_all(&iso_dir);
             eprintln!("blind-check error: {e}");
             process::exit(1);
@@ -1856,6 +1883,7 @@ fn main() {
                 &viewport,
                 terminal,
                 view_port,
+                allow_zoom,
             ) {
                 Ok(d) => {
                     if let Some(vu) = &d.view_url {
@@ -1871,7 +1899,8 @@ fn main() {
             }
         }
         format!(
-            "Screen 0 is attached (also saved at ./screen.png). Use only wm-act to interact.\n{WM_ACT_USAGE}\nRead ./screen.png again after actions to verify visual changes. Think aloud as in a usability test: before each action, say in one short sentence what you are looking for or expect to happen. Never inspect the DOM, source, git history, developer tools, or backend."
+            "Screen 0 is attached (also saved at ./screen.png). Use only wm-act to interact.\n{}\nRead ./screen.png again after actions to verify visual changes. Think aloud as in a usability test: before each action, say in one short sentence what you are looking for or expect to happen. Never inspect the DOM, source, git history, developer tools, or backend.",
+            wm_act_usage(allow_zoom)
         )
     };
 
