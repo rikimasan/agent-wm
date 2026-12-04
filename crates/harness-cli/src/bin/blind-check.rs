@@ -32,7 +32,7 @@ use harness_core::{
         UnifiedProfile,
     },
     spans::{AppSpan, TokenUsage},
-    agent_homes::{credentials_dir, CONTAINER_CREDENTIALS},
+    agent_homes::{agents_root, credentials_dir, CONTAINER_CREDENTIALS},
     random_hex_token,
     wm_client::{build_surface_launch_cmd, default_image, parse_action, rewrite_url_for_docker, WmEndpoint},
 };
@@ -83,6 +83,7 @@ fn actor_ready(rt: &str) -> bool {
     match rt {
         "codex" => home_dir().join(".codex/auth.json").is_file() || credential_mount("OPENAI_API_KEY").is_some(),
         "claude" => credential_mount("CLAUDE_CODE_OAUTH_TOKEN").is_some() || credential_mount("ANTHROPIC_API_KEY").is_some(),
+        "agy" => agy_login_dir().join("antigravity-oauth-token").is_file(),
         _ => false,
     }
 }
@@ -107,14 +108,17 @@ fn select_consumer_runtime(
         let lower = req_model.to_ascii_lowercase();
         let rt = if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4") {
             "codex"
+        } else if lower.starts_with("gemini") {
+            "agy"
         } else {
             "claude"
         };
         return (rt.into(), req_model.into(), caller, "explicit-model");
     }
-    let order: [&str; 2] = match caller.as_deref() {
-        Some("codex") => ["claude", "codex"],
-        _ => ["codex", "claude"],
+    let order: [&str; 3] = match caller.as_deref() {
+        Some("codex") => ["claude", "agy", "codex"],
+        Some("agy" | "gemini") => ["codex", "claude", "agy"],
+        _ => ["codex", "agy", "claude"],
     };
     let reason = if caller.is_some() { "auto-cross-family" } else { "auto-default" };
     let rt = order.into_iter().find(|rt| actor_ready(rt)).unwrap_or(order[0]);
@@ -145,7 +149,7 @@ Not for:
   Diagnose UX from the recorded reasoning trace, token burn, retries, and flamechart.
 
 Options:
-  --runtime <id>        Actor runtime: codex or claude, run in its own container (default: the other family from the caller)
+  --runtime <id>        Actor runtime: codex, claude or agy, run in its own container (default: a different family from the caller)
   --model <name>        Model ID (default: auto-selected for consumer runtime)
   --timeout <sec>       Max wall-clock seconds (default: 180)
   --viewport <WxH>      Viewport for surface mode (default: 1280x800)
@@ -585,7 +589,7 @@ const ACTOR_WORKSPACE: &str = "/workspace";
 
 /// Runtimes the blind actor can be. Each runs in its own container from the environment image,
 /// so it sees only its workspace, a private config home and the one credential it needs.
-const ACTOR_RUNTIMES: [&str; 2] = ["codex", "claude"];
+const ACTOR_RUNTIMES: [&str; 3] = ["codex", "claude", "agy"];
 
 /// The actor's private config home on the host and where it is mounted in the container,
 /// plus any credential files it needs (`-v` arguments).
@@ -602,9 +606,23 @@ fn credential_mount(name: &str) -> Option<String> {
         .then(|| format!("{}:{CONTAINER_CREDENTIALS}/{name}:ro", f.display()))
 }
 
+/// agy's Linux login, made by agy itself inside the container (`sandbox/agy-login.sh`).
+fn agy_login_dir() -> PathBuf {
+    agents_root().join(".gemini").join("antigravity-cli")
+}
+
+/// Files that make up agy's login (not its sessions or caches). The actor's private copy holds
+/// only these; nothing but the agy binary inside the container ever reads them, as agy's terms
+/// require (https://antigravity.google/terms).
+const AGY_LOGIN_FILES: [&str; 3] = ["antigravity-oauth-token", "installation_id", "jetski_state.pbtxt"];
+
 fn actor_credential_hint(runtime: &str) -> String {
     match runtime {
         "codex" => "The Codex actor needs a Codex login (~/.codex/auth.json): run `codex login`".into(),
+        "agy" => format!(
+            "The agy actor needs agy's Linux login in {}: run sandbox/agy-login.sh once",
+            agy_login_dir().display()
+        ),
         _ => format!(
             "The Claude actor needs {}/CLAUDE_CODE_OAUTH_TOKEN (create it with `claude setup-token`) or ANTHROPIC_API_KEY",
             credentials_dir().display()
@@ -635,6 +653,25 @@ fn prepare_actor_home(runtime: &str) -> Result<ActorHome, String> {
             fs::create_dir_all(&dir).map_err(|e| format!("Could not create the Claude actor's home: {e}"))?;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
             Ok(ActorHome { dir, mount_at: "/home/agent/.claude", credential_mounts })
+        }
+        "agy" => {
+            let src = agy_login_dir();
+            if !src.join("antigravity-oauth-token").is_file() {
+                return Err(actor_credential_hint("agy"));
+            }
+            let dir = env::temp_dir().join(format!("bc-agy-home-{}-{}", process::id(), now_ms()));
+            let login = dir.join("antigravity-cli");
+            fs::create_dir_all(&login).map_err(|e| format!("Could not create the agy actor's home: {e}"))?;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            for f in AGY_LOGIN_FILES {
+                if src.join(f).is_file() {
+                    fs::copy(src.join(f), login.join(f)).map_err(|e| format!("Could not copy agy login: {e}"))?;
+                }
+            }
+            // agy's own settings: trust the trial workspace (no first-run trust prompt).
+            fs::write(login.join("settings.json"), json!({ "trustedWorkspaces": [ACTOR_WORKSPACE] }).to_string())
+                .map_err(|e| format!("Could not write agy settings: {e}"))?;
+            Ok(ActorHome { dir, mount_at: "/home/agent/.gemini", credential_mounts: Vec::new() })
         }
         other => Err(format!(
             "blind-check actors run as {} in a container; {other} is not supported as an actor yet",
@@ -1207,6 +1244,24 @@ fn harvest_claude_transcript(session_id: &str, claude_home: &Path, dest: &Path) 
         .map(|e| e.path().join(format!("{session_id}.jsonl")))
         .find(|p| p.is_file())
         .is_some_and(|src| fs::copy(&src, dest).is_ok())
+}
+
+/// Copy the agy transcript of a blind actor session out of the actor's private home
+/// (`antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl`); the
+/// conversation named by `session_id`, else the most recent one.
+fn harvest_agy_transcript(session_id: &str, agy_home: &Path, dest: &Path) -> bool {
+    let brain = agy_home.join("antigravity-cli").join("brain");
+    let tr = |conv: &Path| conv.join(".system_generated").join("logs").join("transcript.jsonl");
+    let by_id = (!session_id.is_empty()).then(|| tr(&brain.join(session_id))).filter(|p| p.is_file());
+    let newest = || {
+        fs::read_dir(&brain)
+            .ok()?
+            .flatten()
+            .map(|e| tr(&e.path()))
+            .filter(|p| p.is_file())
+            .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+    };
+    by_id.or_else(newest).is_some_and(|src| fs::copy(&src, dest).is_ok())
 }
 
 /// Move a Codex rollout transcript for `thread_id` out of `$CODEX_HOME/sessions` into `dest`
@@ -1892,6 +1947,7 @@ fn main() {
     let harvested_rollout = match runtime.as_str() {
         "codex" => harvest_codex_rollout(&session_id, &trace_jsonl, &actor_home.dir),
         "claude" => harvest_claude_transcript(&session_id, &actor_home.dir, &trace_jsonl),
+        "agy" => harvest_agy_transcript(&session_id, &actor_home.dir, &trace_jsonl),
         _ => false,
     };
     let _ = fs::remove_dir_all(&actor_home.dir);

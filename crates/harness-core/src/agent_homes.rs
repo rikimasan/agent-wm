@@ -168,8 +168,21 @@ pub fn prepare(dirs: &ConfigDirs, container_home: &str) -> Result<(), String> {
             },
         })),
     )?;
-    fs::create_dir_all(dirs.gemini.join("antigravity-cli"))
-        .map_err(|e| format!("Failed creating agy home: {e}"))?;
+    // agy keeps its login and settings here; add the workspace to its trusted folders without
+    // touching anything else agy stored in the file.
+    let agy_settings = dirs.gemini.join("antigravity-cli").join("settings.json");
+    let mut settings: serde_json::Map<String, serde_json::Value> = fs::read_to_string(&agy_settings)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let workspace = format!("{container_home}/{CONTAINER_WORKSPACE}");
+    let trusted = settings.entry("trustedWorkspaces").or_insert_with(|| json!([]));
+    if let Some(list) = trusted.as_array_mut() {
+        if !list.iter().any(|v| v.as_str() == Some(workspace.as_str())) {
+            list.push(json!(workspace));
+        }
+    }
+    write(&agy_settings, &pretty(serde_json::Value::Object(settings)))?;
     Ok(())
 }
 
@@ -210,7 +223,11 @@ mod tests {
             .pi
             .join("agent/extensions/context-hygiene/index.ts")
             .is_file());
-        assert!(dirs.gemini.join("antigravity-cli").is_dir());
+        let agy: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dirs.gemini.join("antigravity-cli/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(agy["trustedWorkspaces"], json!(["/home/agent/projects/workspace"]));
         let leftovers = fs::read_dir(&dirs.claude)
             .unwrap()
             .flatten()

@@ -14,7 +14,7 @@ to see what happened when they did.
 | `wm/` — **agent-wm** | A [Smithay](https://github.com/Smithay/smithay) Wayland compositor. Humans and agents drive the same windows: agents through an HTTP/JSON input API (`/act`: click, drag, scroll, type, keys) and screen capture (`/frame.png`), people through a viewer that forwards their real input. Runs headless in Docker today. |
 | `macos/`, `wm/src/bin/agent-wm-view.rs` — **viewers** | Thin windows onto an agent-wm screen for macOS (Swift/AppKit) and Linux (Wayland client). They draw nothing of their own and forward raw keyboard/pointer input, so the experience is the same on both. |
 | `agent-harness` | Starts and controls workspaces (`open`, `wm …`), and profiles agent sessions from Claude Code, Codex, pi and agy into flamecharts, token usage and a step-by-step "journey" (`profile`, `sessions`, `models`, `status`). |
-| `blind-check` | Puts a zero-context LLM actor (Codex or Claude Code) in front of a real surface (a desktop task in agent-wm, a web page, a CLI) and records objective telemetry: actions, reasoning trace, tokens, errors, frames. No LLM grading. The actor runs in its own container with only its workspace and one credential, and reaches agent-wm only through `wm-act`. |
+| `blind-check` | Puts a zero-context LLM actor (Codex, Claude Code or agy) in front of a real surface (a desktop task in agent-wm, a web page, a CLI) and records objective telemetry: actions, reasoning trace, tokens, errors, frames. No LLM grading. The actor runs in its own container with only its workspace and one credential, and reaches agent-wm only through `wm-act`. |
 | `data-probe` | Profiles whole CSV/TSV/JSON/NDJSON/SQLite files for schema drift, mixed types, late nulls and malformed rows. |
 | `evals/wm-daily/` | Everyday desktop tasks (file tidying, reading receipts, finding a password in a photo) run through `blind-check` against agent-wm, with deterministic checks. |
 
@@ -47,7 +47,9 @@ Logins for agents in the workspace:
 - **API keys** go in the same folder, one file per variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
   `GEMINI_API_KEY`). The folder is mounted read-only and exported only when an agent starts, so
   keys don't appear in `docker inspect` or `ps`.
-- **agy** logs in once inside the container: `sandbox/agy-login.sh`.
+- **agy** logs in once inside the container: `sandbox/agy-login.sh`. A blind-check agy actor uses a
+  copy of that login read only by the agy binary itself, as agy's
+  [terms](https://antigravity.google/terms) require for headless use from another harness.
 
 ## Use
 
@@ -80,5 +82,7 @@ The compositor's tests run inside the Docker build.
   cannot be a real Linux session compositor.
 - Chromium inside the container runs with `--no-sandbox` (Docker's default profile blocks its
   sandbox).
-- Harness-launched agents on the host (outside the container) don't get the harness hooks and
-  shared tools yet; that launcher is the next piece of work.
+- Tested on macOS with Docker Desktop (Apple Silicon). On a native Linux Docker Engine host:
+  the container runs as uid 1000, so a host user with a different uid can't write to the mounted
+  folders; and servers bound only to the host's `127.0.0.1` (a `--url` dev server,
+  `blind-check --file`) aren't reachable from containers.
