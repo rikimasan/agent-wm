@@ -505,6 +505,11 @@ fn parse_agent_spans(path: &Path, runtime_hint: &str) -> (String, String, Vec<Ap
                     tokens: (tok.total() > 0).then_some(tok),
                 });
                 last_llm_idx = Some(spans.len() - 1);
+                // What agy says it's doing ("I am going to click ...") is in `content`; `thinking`
+                // (kept above) is only on some rows. Without this, agy journeys had no narration.
+                if let Some(said) = row.get("content").and_then(|x| x.as_str()).filter(|c| !c.trim().is_empty()) {
+                    spans.push(thought_span(format!("agy-said-{seq}"), "agy", "message", said, ts));
+                }
                 cursor = ts;
                 if let Some(tcs) = row.get("tool_calls").and_then(|x| x.as_array()) {
                     for tc in tcs {
