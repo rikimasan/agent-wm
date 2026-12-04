@@ -429,7 +429,7 @@ impl Drop for FileServer {
     }
 }
 
-const WM_ACT_USAGE: &str = "wm-act look | click <x> <y> | double-click <x> <y> | right-click <x> <y> | move <x> <y> | drag <x1> <y1> <x2> <y2> | type \"<text>\" [--enter] | key <combo> | scroll <x> <y> <dy> [dx] | wait [ms]   (clicks/drags take --mods ctrl|shift|alt|super, e.g. --mods ctrl; type enters text literally, use key Return for a new line)";
+const WM_ACT_USAGE: &str = "wm-act look | click <x> <y> | double-click <x> <y> | right-click <x> <y> | move <x> <y> | drag <x1> <y1> <x2> <y2> | type \"<text>\" [--enter] | key <combo> | scroll <x> <y> <dy> [dx] | wait [ms]   (clicks/drags take --mods ctrl|shift|alt|super, e.g. --mods ctrl; type enters text literally, use key Return for a new line; x/y are pixels in ./screen.png, whose size every reply gives as screenSize)";
 
 /// Ops the blind actor may use: only what a person at the screen can do (see, point, type).
 /// Compositor introspection/control (`windows`, `status`, `focus`/`close`/`resize` by id,
@@ -978,7 +978,12 @@ fn spawn_surface_action_relay(
                         true,
                     );
                     let st = ep.get_json("/state.json", 8000).unwrap_or(json!({}));
-                    Ok(json!({ "ok": true, "screen": "./screen.png", "frameSeq": st.get("frameSeq").cloned().unwrap_or(json!(0)) }))
+                    Ok(json!({
+                        "ok": true,
+                        "screen": "./screen.png",
+                        "screenSize": format!("{}x{}", screen_size.0, screen_size.1),
+                        "frameSeq": st.get("frameSeq").cloned().unwrap_or(json!(0)),
+                    }))
                 })();
 
                 let act_dur = act_t0.elapsed().as_millis() as u64;
