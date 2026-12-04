@@ -983,7 +983,8 @@ fn launch_backend(
                 "-p".into(),
                 format!("127.0.0.1:{}:{}", rec.port, rec.port),
                 image.into(),
-                "agent-wm".into(),
+                // Starts a D-Bus session bus for the desktop, then agent-wm.
+                "agent-wm-session".into(),
             ]);
             dargs.extend(args);
             let out = Command::new("docker")

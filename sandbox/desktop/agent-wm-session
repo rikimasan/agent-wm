@@ -1,0 +1,5 @@
+#!/bin/sh
+# The container's desktop session: a D-Bus session bus that the compositor and every app it starts
+# inherit, as on any Linux desktop (settings saved through dconf, thumbnails from tumbler, ...).
+# A WM started inside a native Linux session already has a bus and runs `agent-wm` directly.
+exec dbus-run-session -- agent-wm "$@"

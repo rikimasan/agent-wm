@@ -95,12 +95,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     file \
     shared-mime-info \
     dbus-user-session \
+    tumbler tumbler-plugins-extra \
     adwaita-icon-theme \
     && rm -rf /var/lib/apt/lists/*
 
 # Container limitation, not WM behavior: Docker's default profile forbids the namespaces
 # Chromium's sandbox needs (even with chromium-sandbox), so Chromium runs unsandboxed here.
 COPY sandbox/desktop/chromium-agent-wm.conf /etc/chromium.d/agent-wm
+COPY --chmod=0755 sandbox/desktop/agent-wm-session /usr/local/bin/agent-wm-session
 
 # Headless Wayland compositor (`agent-wm`), native Linux Wayland viewport (`agent-wm-view`), and native Rust CLI tools
 COPY --from=wm-builder /src/target/release/agent-wm /usr/local/bin/agent-wm

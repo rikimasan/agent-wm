@@ -1163,7 +1163,8 @@ impl SurfaceDriver {
                     "-v",
                     &format!("{}:/run/agent-wm/token:ro", token_file.display()),
                     &image,
-                    "agent-wm",
+                    // Starts a D-Bus session bus for the desktop, then agent-wm.
+                    "agent-wm-session",
                     "--socket",
                     "/tmp/agent-wm.sock",
                     "--size",
