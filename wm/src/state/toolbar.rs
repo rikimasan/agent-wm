@@ -725,6 +725,28 @@ impl State {
                     self.frame_changed();
                     return Ok(Some(json!({ "paletteSelected": self.palette.selected })));
                 }
+                "ctrl+a" => {
+                    self.palette.select_all();
+                    self.frame_changed();
+                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
+                }
+                "ctrl+backspace" => {
+                    self.palette.delete_word();
+                    self.frame_changed();
+                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
+                }
+                // A single key types itself, as it does for a person typing in the box.
+                k if k == "space" || combo.trim().chars().count() == 1 => {
+                    let ch = if k == "space" { " ".to_string() } else { combo.trim().to_string() };
+                    self.palette.push_text(&ch);
+                    self.frame_changed();
+                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
+                }
+                // WM shortcuts (Super/Alt) are handled below; any other key stays in the Menu
+                // instead of reaching the window behind it.
+                k if !(k.starts_with("super+") || k.starts_with("meta+") || k.starts_with("alt+")) => {
+                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
+                }
                 _ => {}
             }
         }
@@ -934,6 +956,14 @@ impl State {
 
         // Route raw evdev keys into Command Palette when open
         if self.palette.open {
+            if self.mod_ctrl {
+                return match code {
+                    30 => self.try_wm_key_combo("ctrl+a"),
+                    14 => self.try_wm_key_combo("ctrl+backspace"),
+                    // Other Ctrl combos do nothing in the search box (and don't type a letter).
+                    _ => Ok(Some(json!({ "paletteQuery": self.palette.query }))),
+                };
+            }
             match code {
                 1 => return self.try_wm_key_combo("escape"),
                 28 => return self.try_wm_key_combo("enter"),

@@ -50,6 +50,8 @@ pub(crate) struct PaletteItem {
 pub(crate) struct CommandPalette {
     pub open: bool,
     pub query: String,
+    /// The whole query is selected (Ctrl+A): typing replaces it, Backspace clears it.
+    query_selected: bool,
     pub selected: usize,
     items: Vec<PaletteItem>,
     row_rects: Vec<(Rect, usize)>,
@@ -61,6 +63,7 @@ impl Default for CommandPalette {
         Self {
             open: false,
             query: String::new(),
+            query_selected: false,
             selected: 0,
             items: Vec::new(),
             row_rects: Vec::new(),
@@ -182,6 +185,7 @@ impl CommandPalette {
     pub(crate) fn open(&mut self, window_focused: bool) {
         self.open = true;
         self.query.clear();
+        self.query_selected = false;
         self.selected = 0;
         self.rebuild_items();
         if window_focused {
@@ -198,6 +202,7 @@ impl CommandPalette {
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.query.clear();
+        self.query_selected = false;
         self.selected = 0;
     }
 
@@ -335,6 +340,10 @@ impl CommandPalette {
     }
 
     pub(crate) fn push_text(&mut self, text: &str) {
+        if self.query_selected {
+            self.query.clear();
+            self.query_selected = false;
+        }
         for ch in text.chars() {
             if !ch.is_control() {
                 self.query.push(ch);
@@ -344,7 +353,27 @@ impl CommandPalette {
     }
 
     pub(crate) fn backspace(&mut self) {
-        self.query.pop();
+        if std::mem::take(&mut self.query_selected) {
+            self.query.clear();
+        } else {
+            self.query.pop();
+        }
+        self.selected = 0;
+    }
+
+    /// Ctrl+A, as in any text field.
+    pub(crate) fn select_all(&mut self) {
+        self.query_selected = !self.query.is_empty();
+    }
+
+    /// Ctrl+Backspace: delete the last word (and the spaces before it).
+    pub(crate) fn delete_word(&mut self) {
+        if std::mem::take(&mut self.query_selected) {
+            self.query.clear();
+        } else {
+            let kept = self.query.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+            self.query.truncate(kept);
+        }
         self.selected = 0;
     }
 
@@ -422,7 +451,12 @@ impl CommandPalette {
                 TEXT_MUTED,
             );
         } else {
-            let shown = format!("{}|", self.query);
+            if self.query_selected {
+                let w = text.measure(&self.query, 14.0, false).min(input_rect.width - 28);
+                let sel = Rect { x: input_rect.x + 12, y: input_rect.y + 9, width: w + 4, height: 22 };
+                crate::text::fill_rounded_rect(frame, sel, 3, ROW_SEL_BG);
+            }
+            let shown = if self.query_selected { self.query.clone() } else { format!("{}|", self.query) };
             text.draw(
                 frame,
                 input_rect.x + 14,
