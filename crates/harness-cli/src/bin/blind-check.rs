@@ -28,7 +28,7 @@ use harness_core::{
     http_client::send_wm_rpc,
     now_ms,
     profile::{
-        profile_session_unified_with_extra, render_profile_html, BreakdownMs, TokenBreakdown,
+        profile_session_with_spans, render_profile_html, BreakdownMs, TokenBreakdown,
         UnifiedProfile,
     },
     spans::{AppSpan, TokenUsage},
@@ -726,6 +726,8 @@ struct SurfaceDriver {
     stop: Arc<AtomicBool>,
     action_log: Arc<Mutex<Vec<Value>>>,
     spans: Arc<Mutex<Vec<AppSpan>>>,
+    /// The action relay; finished (with a last read of the WM's spans) before the trace is built.
+    relay: Option<thread::JoinHandle<()>>,
     container_name: Option<String>,
     runtime_dir: Option<PathBuf>,
     /// A natively launched agent-wm (`AGENT_WM_BIN`), killed when the trial ends.
@@ -744,6 +746,46 @@ fn frames_dir_for_run() -> PathBuf {
     d
 }
 
+/// Spans the trial's own WM recorded after `cursor` (its `GET /spans`), so the trace holds this
+/// trial's WM activity and nothing from other sessions on the machine. Spans that started during
+/// `action` (its span id and start) become its children: the journey nests them and the WM time
+/// isn't counted twice.
+fn collect_wm_spans(ep: &WmEndpoint, cursor: &mut u64, action: Option<(&str, u64)>) -> Vec<AppSpan> {
+    let Ok(page) = ep.get_json(&format!("/spans?after={cursor}"), 5000) else {
+        return Vec::new();
+    };
+    *cursor = page.get("next").and_then(|v| v.as_u64()).unwrap_or(*cursor);
+    let mut spans: Vec<AppSpan> = page
+        .get("spans")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if let Some((parent, started)) = action {
+        for s in spans.iter_mut().filter(|s| s.parent_id.is_none() && s.start_ms >= started) {
+            s.parent_id = Some(parent.to_string());
+        }
+    }
+    let missed = page.get("missed").and_then(|v| v.as_u64()).unwrap_or(0);
+    if missed > 0 {
+        let now = now_ms();
+        spans.push(AppSpan {
+            id: format!("wm-missed-{now}"),
+            parent_id: None,
+            source: "surface:wm".into(),
+            kind: "wm".into(),
+            category: "wm:spans-missed".into(),
+            name: "spans missed".into(),
+            detail: format!("{missed} WM spans dropped before blind-check read them"),
+            start_ms: now,
+            end_ms: now,
+            dur_ms: 0,
+            ok: false,
+            pid: None,
+            tokens: None,
+        });
+    }
+    spans
+}
+
 fn spawn_surface_action_relay(
     stop: Arc<AtomicBool>,
     action_log: Arc<Mutex<Vec<Value>>>,
@@ -753,13 +795,19 @@ fn spawn_surface_action_relay(
     force_human_actor: bool,
     initial_screen_size: (u32, u32),
     frames_dir: PathBuf,
-) {
+) -> thread::JoinHandle<()> {
     let relay = iso_dir.join(RELAY_DIR);
     let _ = fs::create_dir_all(&relay);
     thread::spawn(move || {
         let cap = iso_dir.join("screen.png");
         let mut seq = 0u64;
         let mut screen_size = initial_screen_size;
+        // Start after whatever the WM recorded before the trial (startup, fixtures).
+        let mut span_cursor = u64::MAX;
+        let _ = collect_wm_spans(&ep, &mut span_cursor, None);
+        if span_cursor == u64::MAX {
+            span_cursor = 0;
+        }
         while !stop.load(Ordering::Relaxed) {
             // Requests in the order they were made (ids start with a zero-padded timestamp).
             let mut pending: Vec<(String, PathBuf)> = fs::read_dir(&relay)
@@ -944,6 +992,7 @@ fn spawn_surface_action_relay(
                 };
                 {
                     let mut guard = spans.lock().unwrap();
+                    let wm_spans = collect_wm_spans(&ep, &mut span_cursor, Some((&parent_span_id, act_start_ms)));
                     guard.push(AppSpan {
                         id: parent_span_id,
                         parent_id: None,
@@ -960,6 +1009,7 @@ fn spawn_surface_action_relay(
                         tokens: None,
                     });
                     guard.extend(child_spans);
+                    guard.extend(wm_spans);
                 }
                 if let Some(o) = out.as_object_mut() {
                     o.insert("id".into(), id);
@@ -970,7 +1020,9 @@ fn spawn_surface_action_relay(
             }
             thread::sleep(Duration::from_millis(20));
         }
-    });
+        let tail = collect_wm_spans(&ep, &mut span_cursor, None);
+        spans.lock().unwrap().extend(tail);
+    })
 }
 
 impl SurfaceDriver {
@@ -998,7 +1050,7 @@ impl SurfaceDriver {
             let frames_dir = frames_dir_for_run();
             let _ = fs::write(frames_dir.join("000.png"), &png);
             fs::write(&capture_path, png).map_err(|e| format!("write screen.png: {e}"))?;
-            spawn_surface_action_relay(
+            let relay = spawn_surface_action_relay(
                 stop.clone(),
                 action_log.clone(),
                 spans.clone(),
@@ -1015,6 +1067,7 @@ impl SurfaceDriver {
                 stop,
                 action_log,
                 spans,
+                relay: Some(relay),
                 container_name: None,
                 runtime_dir: None,
                 native_child: None,
@@ -1161,7 +1214,7 @@ impl SurfaceDriver {
         fs::write(iso_dir.join("screen.png"), png).map_err(|e| e.to_string())?;
 
         // Background action relay
-        spawn_surface_action_relay(
+        let relay = spawn_surface_action_relay(
             stop.clone(),
             action_log.clone(),
             spans.clone(),
@@ -1179,12 +1232,24 @@ impl SurfaceDriver {
             stop,
             action_log,
             spans,
+            relay: Some(relay),
             container_name: cname,
             runtime_dir: rdir,
             native_child,
             token_dir: Some(token_dir),
             _file_server: file_server,
         })
+    }
+}
+
+impl SurfaceDriver {
+    /// Stop relaying actions and return every span of the trial, including the WM's last ones.
+    fn finish(&mut self) -> Vec<AppSpan> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(relay) = self.relay.take() {
+            let _ = relay.join();
+        }
+        self.spans.lock().unwrap().clone()
     }
 }
 
@@ -1990,15 +2055,9 @@ fn main() {
             }
         }
     }
-    let surface_spans = driver
-        .as_ref()
-        .map(|d| d.spans.lock().unwrap().clone())
-        .unwrap_or_default();
-    for s in &surface_spans {
-        harness_core::spans::append_span(s);
-    }
+    let surface_spans = driver.as_mut().map(SurfaceDriver::finish).unwrap_or_default();
     let mut prof = if fs::metadata(&trace_jsonl).is_ok_and(|m| m.len() > 2) {
-        profile_session_unified_with_extra(&trace_jsonl, &trace_id, &runtime, &surface_spans)
+        profile_session_with_spans(&trace_jsonl, &trace_id, &runtime, &surface_spans)
     } else {
         let mut fallback_spans = vec![AppSpan {
             id: format!("bc-run-{trace_id}"),

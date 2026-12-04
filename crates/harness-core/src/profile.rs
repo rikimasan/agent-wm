@@ -1235,32 +1235,16 @@ fn finalize_profile(title: String, source_id: String, runtime: String, mut spans
 
 /// Profile an agent session transcript AND automatically merge all overlapping
 /// application/WM/hook/subprocess spans from `~/.agent-harness/traces/spans.jsonl`.
+/// That file is machine-wide, so anything else active at the same time is merged too.
 pub fn profile_session_unified(file: &Path, source_id: &str, runtime_hint: &str) -> UnifiedProfile {
-    profile_session_unified_with_extra(file, source_id, runtime_hint, &[])
-}
-
-/// Profile an agent session transcript, merging caller-supplied extra spans (e.g.
-/// `blind-check` surface driver timings) plus overlapping spans from `spans.jsonl`.
-pub fn profile_session_unified_with_extra(
-    file: &Path,
-    source_id: &str,
-    runtime_hint: &str,
-    extra_spans: &[AppSpan],
-) -> UnifiedProfile {
     let (title, runtime, mut spans) = parse_agent_spans(file, runtime_hint);
-    for s in extra_spans {
-        if !spans.iter().any(|x| x.id == s.id) {
-            spans.push(s.clone());
-        }
-    }
     if let (Some(min_t), Some(max_t)) = (
         spans.iter().map(|s| s.start_ms).min(),
         spans.iter().map(|s| s.end_ms).max(),
     ) {
         let win_start = min_t.saturating_sub(2_000);
         let win_end = max_t.saturating_add(2_000);
-        let app_spans = read_app_spans(win_start, win_end, 500);
-        for s in app_spans {
+        for s in read_app_spans(win_start, win_end, 500) {
             // Keep spans that occurred within this session window; exclude unrelated
             // long-lived background shells/daemons that started way before or ended way after.
             if s.start_ms < win_start || s.end_ms > win_end {
@@ -1269,6 +1253,23 @@ pub fn profile_session_unified_with_extra(
             if !spans.iter().any(|x| x.id == s.id) {
                 spans.push(s);
             }
+        }
+    }
+    finalize_profile(title, source_id.to_string(), runtime, spans)
+}
+
+/// Profile a transcript together with exactly the spans the caller collected (a blind-check
+/// trial's driver and its own WM), never the machine-wide span file.
+pub fn profile_session_with_spans(
+    file: &Path,
+    source_id: &str,
+    runtime_hint: &str,
+    collected: &[AppSpan],
+) -> UnifiedProfile {
+    let (title, runtime, mut spans) = parse_agent_spans(file, runtime_hint);
+    for s in collected {
+        if !spans.iter().any(|x| x.id == s.id) {
+            spans.push(s.clone());
         }
     }
     finalize_profile(title, source_id.to_string(), runtime, spans)
@@ -1772,7 +1773,7 @@ mod tests {
                 tokens: None,
             },
         ];
-        let prof = profile_session_unified_with_extra(&file, "surf-cx", "codex", &extra);
+        let prof = profile_session_with_spans(&file, "surf-cx", "codex", &extra);
         // LLM: (7138 - 16 = 7122) + (11265 - 7457 = 3808) = 10930ms
         assert_eq!(prof.breakdown_ms.llm, 10_930);
         // Tool: 7457 - 7138 = 319ms

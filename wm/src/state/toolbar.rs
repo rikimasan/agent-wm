@@ -145,7 +145,7 @@ impl State {
             return Vec::new();
         }
         let workspaces = self.workspaces_summary();
-        let err_count = self.live_spans.iter().filter(|s| !s.ok).count();
+        let err_count = self.span_log.error_count();
         compute_toolbar(
             self.size,
             self.visible_rows,

@@ -43,9 +43,7 @@ use smithay::{
     },
 };
 
-use harness_core::{
-    spans::{append_span, AppSpan},
-};
+use harness_core::spans::AppSpan;
 
 use crate::{
     drawer::{NativeDrawer, NATIVE_DRAWER_ID},
@@ -225,7 +223,7 @@ pub(crate) struct State {
     pub(super) mod_shift: bool,
     pub(super) mod_ctrl: bool,
     pub(super) drawer: NativeDrawer,
-    pub(super) live_spans: Vec<AppSpan>,
+    pub(super) span_log: crate::spanlog::SpanLog,
     pub(super) span_seq: u64,
     pub(super) proc_tracer: ProcTracer,
     pub(super) pending_input: HashMap<u64, (u64, Instant, &'static str)>,
@@ -241,6 +239,7 @@ impl State {
         wayland_display: String,
         runtime_dir: PathBuf,
         viewer: Option<Viewer>,
+        span_log: crate::spanlog::SpanLog,
         view_port: u16,
         workspace_chrome: bool,
         exit_on_last_window: bool,
@@ -349,7 +348,7 @@ impl State {
             mod_shift: false,
             mod_ctrl: false,
             drawer: NativeDrawer::default(),
-            live_spans: Vec::new(),
+            span_log,
             span_seq: 1,
             proc_tracer: ProcTracer::start(),
             pending_input: HashMap::new(),
@@ -383,12 +382,7 @@ impl State {
             pid: Some(std::process::id()),
             tokens: None,
         };
-        append_span(&span);
-        self.live_spans.push(span);
-        if self.live_spans.len() > 400 {
-            let drop_n = self.live_spans.len() - 400;
-            self.live_spans.drain(0..drop_n);
-        }
+        self.span_log.push(span);
     }
 
     pub(super) fn drain_proc_spans(&mut self) {
@@ -408,13 +402,8 @@ impl State {
 
         let mut received = false;
         while let Ok(span) = self.proc_tracer.rx.try_recv() {
-            append_span(&span);
-            self.live_spans.push(span);
+            self.span_log.push(span);
             received = true;
-        }
-        if self.live_spans.len() > 600 {
-            let drop_n = self.live_spans.len() - 600;
-            self.live_spans.drain(0..drop_n);
         }
         if received && self.drawer.is_open() {
             let all = self.all_live_spans();
@@ -424,7 +413,7 @@ impl State {
     }
 
     pub(super) fn all_live_spans(&self) -> Vec<AppSpan> {
-        let mut all = self.live_spans.clone();
+        let mut all = self.span_log.recent();
         all.extend(self.proc_tracer.active_spans());
         all
     }

@@ -64,6 +64,7 @@ pub(crate) struct Shared {
     pub(crate) changed: Condvar,
     /// When set, every HTTP request must carry `Authorization: Bearer <token>`.
     pub(crate) token: Option<String>,
+    pub(crate) spans: crate::spanlog::SpanLog,
 }
 
 pub(crate) struct Viewer(Arc<Shared>);
@@ -73,13 +74,14 @@ impl Viewer {
         host: IpAddr,
         port: u16,
         token: Option<String>,
+        spans: crate::spanlog::SpanLog,
         rpc_tx: rpc::Sender,
     ) -> io::Result<Option<Self>> {
         if port == 0 {
             return Ok(None);
         }
         let listener = TcpListener::bind((host, port))?;
-        let shared = Arc::new(Shared { token, ..Shared::default() });
+        let shared = Arc::new(Shared { token, spans, ..Shared::default() });
         let viewer = Self(shared.clone());
         thread::Builder::new().name("agent-wm-viewer".into()).spawn(move || {
             for stream in listener.incoming() {
@@ -274,6 +276,13 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
                 let scene = shared.snapshot.lock().unwrap().scene.clone();
                 respond_json(&mut stream, "200 OK", &scene, keep_alive)?;
             }
+            (Some("GET"), Some("/spans")) => {
+                let after = query
+                    .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("after=")))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                respond_json(&mut stream, "200 OK", &shared.spans.after(after), keep_alive)?;
+            }
             (Some("GET"), Some("/stream")) => return stream::serve_stream(&mut stream, shared),
             (Some("GET"), Some(p)) if p.starts_with("/surfaces/") && p.ends_with(".rgba") => {
                 let id_str = &p["/surfaces/".len()..p.len() - ".rgba".len()];
@@ -307,13 +316,14 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
                     return bad_request(&mut stream, "incomplete request body", false);
                 }
                 let spans = harness_core::spans::parse_otlp_json(&body);
-                for span in &spans {
-                    harness_core::spans::append_span(span);
+                let accepted = spans.len();
+                for span in spans {
+                    shared.spans.push(span);
                 }
                 respond_json(
                     &mut stream,
                     "200 OK",
-                    &serde_json::json!({ "partialSuccess": {}, "acceptedSpans": spans.len() }),
+                    &serde_json::json!({ "partialSuccess": {}, "acceptedSpans": accepted }),
                     keep_alive,
                 )?;
             }

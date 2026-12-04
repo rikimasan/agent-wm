@@ -6,6 +6,7 @@ mod palette;
 mod proctrace;
 mod render;
 mod rpc;
+mod spanlog;
 mod state;
 mod stream;
 mod text;
@@ -215,7 +216,14 @@ fn run(options: Options) -> Result<()> {
         }
     })?;
     let rpc_tx = rpc::register(&handle, listener)?;
-    let viewer = viewer::Viewer::start(options.view_host, options.view_port, options.token.clone(), rpc_tx)?;
+    let span_log = spanlog::SpanLog::new();
+    let viewer = viewer::Viewer::start(
+        options.view_host,
+        options.view_port,
+        options.token.clone(),
+        span_log.clone(),
+        rpc_tx,
+    )?;
 
     let mut runtime = Runtime {
         state: State::new(
@@ -225,6 +233,7 @@ fn run(options: Options) -> Result<()> {
             wayland_display.clone(),
             runtime_dir.path.clone(),
             viewer,
+            span_log,
             options.view_port,
             options.workspace,
             options.exit_on_last_window,

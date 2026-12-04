@@ -162,8 +162,7 @@ impl CompositorHandler for State {
                         pid: None,
                         tokens: None,
                     };
-                    harness_core::spans::append_span(&span);
-                    self.live_spans.push(span);
+                    self.span_log.push(span);
                 }
             }
             // Focus first, then lay out: relayout scrolls the *focused* window into view, so the
@@ -249,8 +248,7 @@ impl CompositorHandler for State {
                             pid: None,
                             tokens: None,
                         };
-                        harness_core::spans::append_span(&span);
-                        self.live_spans.push(span);
+                        self.span_log.push(span);
                     }
                 }
             }
