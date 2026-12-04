@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Run evals/wm-daily workflows: fresh agent-wm per workflow, blind actor, deterministic verify.
+"""Run a suite of desktop workflows: fresh agent-wm per workflow, blind actor, deterministic verify.
 
-Usage: run.py [--runtime codex] [--model gpt-6.1-terra] [--only id,id] [--port 8088]
-Writes evals/results/wm-daily/<ts>-<runtime>.json and prints a compact table.
+Usage: run.py [--suite DIR] [--runtime codex] [--model gpt-6.1-terra] [--only id,id] [--port 8088]
+A suite is a folder with workflows.json, fixtures.sh, verify.py and optionally assets/ (copied into
+the desktop at /tmp/fixture-assets before fixtures.sh runs). The default suite is this folder
+(evals/wm-daily); private suites (held-out tasks) live outside the public repo. A workflow with
+"verify": false (e.g. live web) is judged from its trace only. Results go to
+evals/results/<suite>/ for this suite, or <suite>/results/ for one outside the repo.
 """
 import argparse, json, os, subprocess, sys, time
 
@@ -16,7 +20,7 @@ def sh(args, **kw):
     return subprocess.run(args, capture_output=True, text=True, **kw)
 
 
-def fresh_wm(port):
+def fresh_wm(port, suite):
     """Fresh agent-wm on a neutral, empty workspace (never this repo: the actor could browse
     the evals/goals), then seed an ordinary home folder via fixtures.sh."""
     import tempfile
@@ -27,7 +31,12 @@ def fresh_wm(port):
         raise SystemExit(f"agent-wm failed to start: {r.stderr[-500:]}")
     st = json.loads(sh([AH, "wm", "status", "--json"]).stdout)
     name = st["session"]["containerName"]
-    with open(os.path.join(HERE, "fixtures.sh")) as f:
+    assets = os.path.join(suite, "assets")
+    if os.path.isdir(assets):
+        r = sh(["docker", "cp", assets + "/.", f"{name}:/tmp/fixture-assets"])
+        if r.returncode != 0:
+            raise SystemExit(f"copying assets failed: {r.stderr[-500:]}")
+    with open(os.path.join(suite, "fixtures.sh")) as f:
         r = subprocess.run(["docker", "exec", "-i", name, "sh", "-s"], stdin=f, capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
         raise SystemExit(f"fixtures failed: {r.stderr[-500:]}")
@@ -39,16 +48,20 @@ def main():
     ap.add_argument("--model", default="")
     ap.add_argument("--only", default="")
     ap.add_argument("--port", type=int, default=8088)
+    ap.add_argument("--suite", default=HERE)
     a = ap.parse_args()
-    spec = json.load(open(os.path.join(HERE, "workflows.json")))
+    suite = os.path.abspath(a.suite)
+    spec = json.load(open(os.path.join(suite, "workflows.json")))
     only = set(filter(None, a.only.split(",")))
     rows = []
     for wf in spec["workflows"]:
         if only and wf["id"] not in only:
             continue
-        fresh_wm(a.port)
+        fresh_wm(a.port, suite)
         cmd = [BC, "surface", "--wm", f"http://127.0.0.1:{a.port}", "--task", wf["goal"], "--runtime", a.runtime,
-               "--timeout", "600", "--verify-cmd", f"python3 {os.path.join(HERE, 'verify.py')} {wf['id']}", "--json"]
+               "--timeout", "600", "--json"]
+        if wf.get("verify", True):
+            cmd += ["--verify-cmd", f"python3 {os.path.join(suite, 'verify.py')} {wf['id']}"]
         if a.model:
             cmd += ["--model", a.model]
         r = sh(cmd, timeout=900)
@@ -76,7 +89,9 @@ def main():
         })
         print(json.dumps(rows[-1]), flush=True)
     sh([AH, "wm", "down", "--name", "default"])  # the last workflow's agent-wm
-    out_dir = os.path.join(ROOT, "evals", "results", "wm-daily")
+    inside_repo = os.path.commonpath([suite, ROOT]) == ROOT
+    out_dir = (os.path.join(ROOT, "evals", "results", os.path.basename(suite)) if inside_repo
+               else os.path.join(suite, "results"))
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{a.runtime}.json")
     json.dump({"runtime": a.runtime, "rows": rows}, open(out, "w"), indent=2)
