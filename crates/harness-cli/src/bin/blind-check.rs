@@ -44,6 +44,8 @@ fn default_consumer_model(rt: &str) -> &'static str {
     match rt {
         "agy" => "gemini-4-hydrogen-low",
         "codex" => "gpt-6.1-terra",
+        // Pinned like the others, so results don't shift when the account's default model changes.
+        "claude" => "claude-sonnet-5-5",
         _ => "",
     }
 }
