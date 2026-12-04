@@ -349,47 +349,24 @@ fn persist_record(file: &Path, rec: &WmSessionRecord) -> Result<(), String> {
     })
 }
 
-fn pid_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
+/// Runs a workspace's startup or shutdown while holding that workspace's lock, so two commands
+/// never start or stop the same workspace at once. Other workspaces aren't blocked, and a second
+/// command for the same one waits for the first. The OS releases the lock if the holder dies.
 fn with_lifecycle<T>(name: &str, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
     let file = record_path(name)?;
     let dir = file.parent().unwrap_or(Path::new("/tmp"));
     let _ = fs::create_dir_all(dir);
-    let ticket_name = format!(".lifecycle-{}-{}", std::process::id(), now_ms());
-    let ticket = dir.join(&ticket_name);
-    fs::OpenOptions::new()
+    let lock_path = dir.join(format!(".lifecycle-{name}.lock"));
+    let lock = fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
-        .open(&ticket)
-        .map_err(|e| format!("Failed acquiring workspace lock: {e}"))?;
-    let result = (|| {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let fname = ent.file_name().to_string_lossy().into_owned();
-                if fname == ticket_name || !fname.starts_with(".lifecycle-") {
-                    continue;
-                }
-                let parts: Vec<&str> = fname.split('-').collect();
-                if let Some(owner_pid) = parts.get(1).and_then(|p| p.parse::<u32>().ok()) {
-                    if pid_alive(owner_pid) {
-                        return Err(format!(
-                            "Workspace startup or shutdown is in progress (PID {owner_pid}). Retry when it finishes"
-                        ));
-                    }
-                    let _ = fs::remove_file(ent.path());
-                }
-            }
-        }
-        f(&file)
-    })();
-    let _ = fs::remove_file(&ticket);
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("Failed opening workspace lock {}: {e}", lock_path.display()))?;
+    lock.lock()
+        .map_err(|e| format!("Failed acquiring workspace lock {}: {e}", lock_path.display()))?;
+    let result = f(&file);
+    let _ = lock.unlock();
     result
 }
 
