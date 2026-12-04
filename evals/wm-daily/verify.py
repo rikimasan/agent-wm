@@ -11,7 +11,8 @@ AH = os.path.join(ROOT, "target", "release", "agent-harness")
 
 
 def container():
-    out = subprocess.run([AH, "wm", "status", "--json"], capture_output=True, text=True, check=True).stdout
+    name = os.environ.get("AGENT_WM_NAME", "default")  # set by run.py
+    out = subprocess.run([AH, "wm", "status", "--name", name, "--json"], capture_output=True, text=True, check=True).stdout
     return json.loads(out)["session"]["containerName"]
 
 
