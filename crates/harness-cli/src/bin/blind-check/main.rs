@@ -39,6 +39,7 @@ use harness_core::{
     random_hex_token,
     wm_client::{build_surface_launch_cmd, default_image, parse_action, rewrite_url_for_docker, WmEndpoint},
 };
+use base64::Engine;
 use serde_json::{json, Value};
 
 const VALID_RUNTIMES: [&str; 6] = ["agy", "codex", "claude", "pi", "opencode", "gemini"];
@@ -513,7 +514,8 @@ fn run_wm_act_client(args: &[String]) -> ! {
         eprintln!("Usage: blind-check wm-act <iso-dir> <action> [args...]\n{WM_ACT_USAGE}");
         process::exit(2);
     }
-    let relay = PathBuf::from(&args[0]).join(RELAY_DIR);
+    let iso_dir = PathBuf::from(&args[0]);
+    let relay = iso_dir.join(RELAY_DIR);
     let op = args[1].as_str();
     let rest = &args[2..];
     let zoom = env::var_os(NO_ZOOM_ENV).is_none();
@@ -529,7 +531,17 @@ fn run_wm_act_client(args: &[String]) -> ! {
             process::exit(2);
         }
     };
-    match relay_request(&relay, op, action) {
+    // The reply names the file the actor should open (./screen.png or ./zoom.png); the image
+    // came inside the reply and is saved under that name here, on the actor's side.
+    let saved = relay_request(&relay, op, action).and_then(|mut reply| {
+        if let Some(png) = take_png(&mut reply)? {
+            let name = ["screen", "zoom"].iter().find_map(|k| reply.get(k).and_then(Value::as_str));
+            let name = name.ok_or("the reply carries an image but does not name it")?;
+            fs::write(iso_dir.join(name), png).map_err(|e| format!("could not save {name}: {e}"))?;
+        }
+        Ok(reply)
+    });
+    match saved {
         Ok(reply) => {
             println!("{reply}");
             process::exit(if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) { 0 } else { 1 });
@@ -541,14 +553,29 @@ fn run_wm_act_client(args: &[String]) -> ! {
     }
 }
 
-/// Puts new contents at `path` by writing beside it and renaming. The actor reads these files
-/// from its container the moment a reply names them; a file overwritten in place can be read
-/// there with its new bytes but its previous length, which cuts a screenshot short.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+/// Key under which a reply carries its image (base64 PNG).
+///
+/// The workspace folder is shared between the relay on the host and the actor's container, and
+/// a file one side replaces is not dependably whole, or even present, for the other straight
+/// away. Requests and replies are each written once under a name never used before, which is
+/// dependable, so the image travels inside the reply and no image file crosses that boundary.
+const REPLY_PNG: &str = "png";
+
+fn with_png(mut reply: Value, png: &[u8]) -> Value {
+    reply[REPLY_PNG] = json!(base64::engine::general_purpose::STANDARD.encode(png));
+    reply
+}
+
+/// Takes the image out of a reply, leaving the text an actor reads.
+fn take_png(reply: &mut Value) -> Result<Option<Vec<u8>>, String> {
+    let Some(encoded) = reply.as_object_mut().and_then(|o| o.remove(REPLY_PNG)) else {
+        return Ok(None);
+    };
+    let encoded = encoded.as_str().ok_or("the reply's image is not text")?;
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map(Some)
+        .map_err(|e| format!("the reply's image is not base64: {e}"))
 }
 
 /// Hands one action to the relay and waits for its reply (which may itself say `ok: false`).
@@ -918,7 +945,6 @@ fn spawn_surface_action_relay(
     let relay = iso_dir.join(RELAY_DIR);
     let _ = fs::create_dir_all(&relay);
     thread::spawn(move || {
-        let cap = iso_dir.join("screen.png");
         let mut seq = 0u64;
         let mut screen_size = initial_screen_size;
         // Start after whatever the WM recorded before the trial (startup, fixtures).
@@ -1001,9 +1027,9 @@ fn spawn_surface_action_relay(
                             12_000,
                         )?;
                         let size = png_dimensions(&png).unwrap_or((0, 0));
-                        replace_file(&iso_dir.join("zoom.png"), &png).map_err(|e| e.to_string())?;
                         let _ = fs::write(frames_dir.join(format!("{seq:03}-zoom.png")), &png);
-                        return Ok(json!({ "ok": true, "zoom": "./zoom.png", "zoomSize": format!("{}x{}", size.0, size.1) }));
+                        let reply = json!({ "ok": true, "zoom": "./zoom.png", "zoomSize": format!("{}x{}", size.0, size.1) });
+                        return Ok(with_png(reply, &png));
                     }
                     if op == "wait" {
                         let ms = req.get("ms").and_then(|v| v.as_u64()).unwrap_or(180);
@@ -1113,7 +1139,6 @@ fn spawn_surface_action_relay(
                     let bytes_len = png.len();
                     let frame_name = format!("{seq:03}.png");
                     let _ = fs::write(frames_dir.join(&frame_name), &png);
-                    replace_file(&cap, &png).map_err(|e| e.to_string())?;
                     push_sub(
                         "wm:capture",
                         "frame.png",
@@ -1123,12 +1148,13 @@ fn spawn_surface_action_relay(
                         true,
                     );
                     let st = ep.get_json("/state.json", 8000).unwrap_or(json!({}));
-                    Ok(json!({
+                    let reply = json!({
                         "ok": true,
                         "screen": "./screen.png",
                         "screenSize": format!("{}x{}", screen_size.0, screen_size.1),
                         "frameSeq": st.get("frameSeq").cloned().unwrap_or(json!(0)),
-                    }))
+                    });
+                    Ok(with_png(reply, &png))
                 })();
 
                 let act_dur = act_t0.elapsed().as_millis() as u64;
