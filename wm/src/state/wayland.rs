@@ -449,6 +449,11 @@ impl State {
     fn note_size_mismatch(&mut self, window_id: u64, top: &ToplevelSurface) {
         // A window given no size (a floating dialog) chooses its own.
         let Some(given) = top.current_state().size else { return };
+        // A different size is already on its way to the window: what it drew at the old one
+        // says nothing about where it will end up.
+        if top.with_pending_state(|latest| latest.size) != Some(given) {
+            return;
+        }
         let surface = top.wl_surface();
         let Some(drawn) = self.natural_size(surface) else { return };
         let found = SizeMismatch::of((given.w, given.h), drawn, self.min_size(surface));
