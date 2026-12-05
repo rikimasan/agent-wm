@@ -3,14 +3,17 @@
 
 Usage: run.py [--suite DIR] [--runtime codex[,claude,agy]] [--model gpt-6.1-terra] [--only id,id]
               [--port 8088] [--name default] [--repeat N] [--no-zoom] [--effort low|medium|high|xhigh]
-              [--act-via mcp|shell]
+              [--act-via mcp|shell] [--rows resize|shrink[:FRACTION][,live]]
 --repeat runs each workflow N times and reports medians and spread; --no-zoom hides wm-act zoom
 from the actor, for comparing runs with and without it. --effort sets the actor's reasoning effort
 (blind-check's default when omitted); --act-via picks how the actor reaches the desktop (tools
 whose results show the screen, or the wm-act command), by default whichever its runtime supports.
+--rows is experimental: what rows do when several are shown and their windows have too little
+height (resize the windows, or draw the row smaller; "live" lets a smaller row take input).
 Several runtimes run in parallel, each on its own desktop (workspace eval-<runtime>, port 8088+i).
 A suite is a folder with workflows.json, fixtures.sh, verify.py and optionally assets/ (copied into
-the desktop at /tmp/fixture-assets before fixtures.sh runs). The default suite is this folder
+the desktop at /tmp/fixture-assets before fixtures.sh runs). workflows.json may list "desktop"
+steps that open the windows every task starts from. The default suite is this folder
 (evals/wm-daily); private suites (held-out tasks) live outside the public repo. A workflow with
 "verify": false (e.g. live web) is judged from its trace only. Results go to
 evals/results/<suite>/ for this suite, or <suite>/results/ for one outside the repo.
@@ -27,13 +30,15 @@ def sh(args, **kw):
     return subprocess.run(args, capture_output=True, text=True, **kw)
 
 
-def fresh_wm(port, suite, name):
+def fresh_wm(port, suite, name, rows=""):
     """Fresh agent-wm on a neutral, empty workspace (never this repo: the actor could browse
     the evals/goals), then seed an ordinary home folder via fixtures.sh."""
     import tempfile
     sh([AH, "wm", "down", "--name", name])
     ws = tempfile.mkdtemp(prefix="home-")
-    r = sh([AH, "open", ws, "--name", name, "--no-host-data", "--no-open", "--port", str(port)], timeout=300)
+    # Experimental: how crowded rows behave (the compositor's AGENT_WM_ROWS), for comparing options.
+    env = {**os.environ, "AGENT_WM_ROWS": rows} if rows else None
+    r = sh([AH, "open", ws, "--name", name, "--no-host-data", "--no-open", "--port", str(port)], timeout=300, env=env)
     if r.returncode != 0:
         raise SystemExit(f"agent-wm failed to start: {r.stderr[-500:]}")
     st = json.loads(sh([AH, "wm", "status", "--name", name, "--json"]).stdout)
@@ -49,6 +54,44 @@ def fresh_wm(port, suite, name):
         raise SystemExit(f"fixtures failed: {r.stderr[-500:]}")
 
 
+def window_count(name):
+    return len(json.loads(sh([AH, "wm", "act", "--name", name, "windows"]).stdout)["windows"])
+
+
+def set_up_desktop(name, steps):
+    """Opens the windows a suite's tasks start from: ["spawn", command] waits for the new window,
+    ["key", combo] and ["type", text] go to whatever has focus (super+n adds a row, super+minus
+    shows one more row)."""
+    for kind, arg in steps:
+        if kind == "spawn":
+            before = window_count(name)
+            sh([AH, "wm", "spawn", "--name", name, "--cmd", arg])
+            deadline = time.time() + 30
+            while window_count(name) <= before:
+                if time.time() > deadline:
+                    raise SystemExit(f"desktop setup: no window appeared for {arg!r}")
+                time.sleep(0.2)
+        elif kind in ("key", "type"):
+            r = sh([AH, "wm", "act", "--name", name, kind, arg])
+            if r.returncode != 0:
+                raise SystemExit(f"desktop setup: {kind} {arg!r} failed: {r.stderr[-300:]}")
+        else:
+            raise SystemExit(f"desktop setup: unknown step {kind!r}")
+    # Windows redraw for a while after being opened and resized; the task starts from the
+    # finished picture, so wait until two screenshots in a row are the same.
+    import tempfile
+    shot = os.path.join(tempfile.mkdtemp(prefix="setup-"), "screen.png")
+    last = None
+    for _ in range(40):
+        sh([AH, "wm", "act", "--name", name, "--out", shot, "look"])
+        now = open(shot, "rb").read()
+        if now == last:
+            return
+        last = now
+        time.sleep(0.3)
+    raise SystemExit("desktop setup: the screen never stopped changing")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runtime", default="codex")
@@ -61,6 +104,7 @@ def main():
     ap.add_argument("--no-zoom", action="store_true")
     ap.add_argument("--effort", default="")
     ap.add_argument("--act-via", default="")
+    ap.add_argument("--rows", default="")
     a = ap.parse_args()
     suite = os.path.abspath(a.suite)
     runtimes = [r for r in a.runtime.split(",") if r]
@@ -72,7 +116,8 @@ def main():
     for wf, rep_i in [(wf, i) for wf in spec["workflows"] for i in range(a.repeat)]:
         if only and wf["id"] not in only:
             continue
-        fresh_wm(a.port, suite, a.name)
+        fresh_wm(a.port, suite, a.name, a.rows)
+        set_up_desktop(a.name, spec.get("desktop", []))
         cmd = [BC, "surface", "--wm", f"http://127.0.0.1:{a.port}", "--task", wf["goal"], "--runtime", a.runtime,
                "--timeout", "600", "--json"]
         if wf.get("verify", True):
@@ -109,6 +154,7 @@ def main():
             "model": d.get("model"),
             "effort": d.get("effort"),
             "actVia": d.get("actVia"),
+            "rows": a.rows or None,
             "trace": (d.get("trace") or {}).get("flamegraphPath"),
             "zooms": sum(1 for x in ((d.get("surface") or {}).get("actionLog") or []) if x.get("op") == "zoom"),
             "sizeMismatches": (d.get("surface") or {}).get("sizeMismatches") or [],
@@ -120,7 +166,7 @@ def main():
     out_dir = (os.path.join(ROOT, "evals", "results", os.path.basename(suite)) if inside_repo
                else os.path.join(suite, "results"))
     os.makedirs(out_dir, exist_ok=True)
-    arm = "-".join(filter(None, ["nozoom" if a.no_zoom else "zoom", a.effort, a.act_via]))
+    arm = "-".join(filter(None, ["nozoom" if a.no_zoom else "zoom", a.effort, a.act_via, a.rows.replace(":", "").replace(",", "-")]))
     out = os.path.join(out_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{a.runtime}-{arm}.json")
     json.dump({"runtime": a.runtime, "arm": arm, "repeat": a.repeat, "rows": rows}, open(out, "w"), indent=2)
     print_summary(rows)
@@ -162,6 +208,8 @@ def run_parallel(a, runtimes):
             args += ["--effort", a.effort]
         if a.act_via:
             args += ["--act-via", a.act_via]
+        if a.rows:
+            args += ["--rows", a.rows]
         if a.only:
             args += ["--only", a.only]
         if a.model:
