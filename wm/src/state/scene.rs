@@ -45,6 +45,11 @@ impl State {
             .or_else(|| self.pixels.get(&surface.id()).map(|p| { let s = p.size(); (s.w, s.h) }))
     }
 
+    /// Narrowest the window says it can be drawn (xdg_toplevel min size), 0 if it sets no limit.
+    pub(super) fn min_width(&self, surface: &WlSurface) -> i32 {
+        with_states(surface, |states| states.cached_state.get::<SurfaceCachedState>().current().min_size.w).max(0)
+    }
+
     fn layers(&self, window: &Window) -> (Vec<Layer>, usize) {
         let root = window.surface.wl_surface();
         let mut layers = Vec::new();

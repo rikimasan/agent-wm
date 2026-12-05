@@ -194,6 +194,14 @@ impl CompositorHandler for State {
                     }
                 }
             }
+            // A window in a row that now says it cannot be as narrow as its column gets the width
+            // it needs (apps often state their minimum only after their first frame).
+            if mapped && previously_mapped && top.parent().is_none() {
+                let width = self.windows.iter().find(|w| w.id == window_id).map(|w| w.rect.width);
+                if width.is_some_and(|width| self.min_width(surface) > width) {
+                    self.relayout();
+                }
+            }
             if mapped && !previously_mapped {
                 self.ever_mapped = true;
                 self.focus_mapped(window_id);

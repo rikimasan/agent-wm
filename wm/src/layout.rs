@@ -297,20 +297,32 @@ pub(crate) fn compute_zoomed_rows(
     bands
 }
 
+/// One window's place in a row strip.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Column {
+    /// Share of the row's width (`Window::width_fraction`: 0 = automatic, else a preset).
+    pub fraction: f32,
+    /// Narrowest the window says it can be drawn, 0 if it sets no limit. Its column is never
+    /// narrower than this, even if that makes it wider than the row: the strip scrolls, so
+    /// nothing is gained by cutting a window off.
+    pub min_width: i32,
+}
+
 /// Computes horizontal Niri/PaperWM strip rects for windows within a single row band.
 /// Returns `(window_rects, max_scroll_x)`.
 pub(crate) fn compute_row_strip(
     content: Rect,
-    width_fractions: &[f32],
+    columns: &[Column],
     scroll_x: i32,
     gap: i32,
 ) -> (Vec<Rect>, i32) {
+    let width_fractions: Vec<f32> = columns.iter().map(|c| c.fraction).collect();
     let n = width_fractions.len();
     if n == 0 || content.width <= 0 || content.height <= 0 {
         return (Vec::new(), 0);
     }
     let mut widths: Vec<i32> = Vec::with_capacity(n);
-    for &frac in width_fractions {
+    for &frac in &width_fractions {
         let eff = if frac <= 0.01 {
             if n == 1 { 1.0 } else { 0.5 }
         } else {
@@ -330,6 +342,9 @@ pub(crate) fn compute_row_strip(
         && (width_fractions[1] <= 0.01 || (width_fractions[1] - 0.5).abs() < 0.01)
     {
         widths[1] = (content.width - widths[0] - gap).max(160);
+    }
+    for (width, column) in widths.iter_mut().zip(columns) {
+        *width = (*width).max(column.min_width);
     }
     let total_w: i32 = widths.iter().sum::<i32>() + gap * (n.saturating_sub(1) as i32);
     let max_scroll = (total_w - content.width).max(0);
@@ -459,6 +474,35 @@ mod tests {
             width,
             height,
         }
+    }
+
+    fn columns(min_widths: &[i32]) -> Vec<Column> {
+        min_widths.iter().map(|&min_width| Column { fraction: 0.0, min_width }).collect()
+    }
+
+    #[test]
+    fn two_windows_share_a_row_in_halves() {
+        let (rects, max_scroll) = compute_row_strip(rect(10, 40, 1420, 800), &columns(&[0, 0]), 0, 8);
+        assert_eq!(rects, [rect(10, 40, 706, 800), rect(724, 40, 706, 800)]);
+        assert_eq!(max_scroll, 0);
+    }
+
+    #[test]
+    fn a_column_is_never_narrower_than_its_window_can_be() {
+        // A save dialog that cannot be drawn under 728 wide, beside a browser, on a 1420 row.
+        let (rects, max_scroll) = compute_row_strip(rect(10, 40, 1420, 800), &columns(&[0, 728]), 0, 8);
+        assert_eq!(rects, [rect(10, 40, 706, 800), rect(724, 40, 728, 800)]);
+        // The row is now wider than the screen by the difference, and scrolls to show it.
+        assert_eq!(max_scroll, 22);
+        let (scrolled, _) = compute_row_strip(rect(10, 40, 1420, 800), &columns(&[0, 728]), 22, 8);
+        assert_eq!(scrolled[1], rect(702, 40, 728, 800));
+    }
+
+    #[test]
+    fn a_window_wider_than_the_row_gets_its_width() {
+        let (rects, max_scroll) = compute_row_strip(rect(0, 0, 600, 400), &columns(&[900]), 0, 8);
+        assert_eq!(rects, [rect(0, 0, 900, 400)]);
+        assert_eq!(max_scroll, 300);
     }
 
     #[test]

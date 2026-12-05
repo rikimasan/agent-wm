@@ -9,7 +9,7 @@ use smithay::reexports::{
 use crate::{
     drawer::DrawerTab,
     layout::{
-        compute_rects_in, compute_row_strip, compute_toolbar, compute_zoomed_rows,
+        compute_rects_in, compute_row_strip, Column, compute_toolbar, compute_zoomed_rows,
         LayoutMode, WindowMeta, Rect, RowBand, ToolbarItem, WorkspaceSummary, DRAWER_WIDTH,
         TOP_BAR_HEIGHT, WIDTH_PRESETS,
     },
@@ -196,7 +196,7 @@ impl State {
         if self.has_workspace_chrome() {
             let bands = self.visible_row_bands();
             for band in &bands {
-                let row_wins: Vec<(u64, f32)> = self
+                let row_wins: Vec<(u64, Column)> = self
                     .windows
                     .iter()
                     .filter(|w| {
@@ -205,7 +205,10 @@ impl State {
                             && w.workspace == band.workspace_id
                             && self.mapped(&w.surface)
                     })
-                    .map(|w| (w.id, w.width_fraction))
+                    .map(|w| {
+                        let min_width = self.min_width(w.surface.wl_surface());
+                        (w.id, Column { fraction: w.width_fraction, min_width })
+                    })
                     .collect();
                 if row_wins.is_empty() {
                     continue;
@@ -216,9 +219,9 @@ impl State {
                         continue;
                     }
                 }
-                let fracs: Vec<f32> = row_wins.iter().map(|(_, f)| *f).collect();
+                let columns: Vec<Column> = row_wins.iter().map(|(_, column)| *column).collect();
                 let mut scroll_x = self.row_scroll_x.get(&band.workspace_id).copied().unwrap_or(0);
-                let (mut rects, max_scroll) = compute_row_strip(band.content, &fracs, scroll_x, gap);
+                let (mut rects, max_scroll) = compute_row_strip(band.content, &columns, scroll_x, gap);
                 scroll_x = scroll_x.clamp(0, max_scroll);
                 // Keep focused window framed cleanly inside its row strip (for a focused dialog,
                 // its parent window).
@@ -235,7 +238,7 @@ impl State {
                         }
                         if delta != 0 {
                             scroll_x = (scroll_x + delta).clamp(0, max_scroll);
-                            let (shifted, _) = compute_row_strip(band.content, &fracs, scroll_x, gap);
+                            let (shifted, _) = compute_row_strip(band.content, &columns, scroll_x, gap);
                             rects = shifted;
                         }
                     }
