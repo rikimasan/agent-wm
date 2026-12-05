@@ -188,6 +188,14 @@ impl State {
     }
 
     pub(super) fn relayout(&mut self) {
+        /// xdg_wm_base version that introduced the tiled states.
+        const TILED_STATES_SINCE: u32 = 2;
+        const TILED_EDGES: [xdg_toplevel::State; 4] = [
+            xdg_toplevel::State::TiledLeft,
+            xdg_toplevel::State::TiledRight,
+            xdg_toplevel::State::TiledTop,
+            xdg_toplevel::State::TiledBottom,
+        ];
         let drawer = self.drawer_rect();
         let gap = if self.has_workspace_chrome() { 8 } else { 4 };
         let mut rect_by_id: std::collections::HashMap<u64, (Rect, bool)> =
@@ -331,15 +339,27 @@ impl State {
                 window.surface.with_pending_state(|state| {
                     state.size = too_big.then(|| (rect.width, rect.height).into());
                     state.states.unset(xdg_toplevel::State::Maximized);
+                    for edge in TILED_EDGES {
+                        state.states.unset(edge);
+                    }
                 });
                 window.surface.send_pending_configure();
                 continue;
             }
+            let knows_tiled = window.surface.version() >= TILED_STATES_SINCE;
             window.surface.with_pending_state(|state| {
                 let size = (rect.width, rect.height).into();
                 state.size = Some(size);
                 state.bounds = Some(size);
-                if is_max {
+                // The compositor chose this size, so the window is tiled on every side. Without
+                // that an app may treat the size as a suggestion: GTK returns to the size it
+                // prefers when it leaves the maximized state, and draws wider than its column.
+                for edge in TILED_EDGES {
+                    state.states.set(edge);
+                }
+                // Apps on a protocol version older than the tiled states (GTK 3) are never sent
+                // them; "maximized" is the one state that tells those the size is fixed.
+                if is_max || !knows_tiled {
                     state.states.set(xdg_toplevel::State::Maximized);
                 } else {
                     state.states.unset(xdg_toplevel::State::Maximized);
