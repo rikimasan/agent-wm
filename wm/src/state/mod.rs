@@ -47,7 +47,7 @@ use harness_core::spans::AppSpan;
 
 use crate::{
     drawer::{NativeDrawer, NATIVE_DRAWER_ID},
-    layout::{LayoutMode, Rect, SizeMismatch, WindowMeta},
+    layout::{LayoutMode, Rect, RowPolicy, SizeMismatch, WindowMeta},
     palette::CommandPalette,
     proctrace::ProcTracer,
     render::Pixels,
@@ -77,7 +77,10 @@ impl ClientData for ClientState {}
 pub(super) struct Window {
     pub(super) id: u64,
     pub(super) surface: ToplevelSurface,
+    /// The window's own geometry: its real size, and its position in its row's layout space.
     pub(super) rect: Rect,
+    /// Where it appears on screen: `rect`, except in a row drawn smaller than its windows.
+    pub(super) shown: Rect,
     pub(super) surface_rev: u64,
     pub(super) meta: WindowMeta,
     pub(super) pid: Option<u32>,
@@ -145,6 +148,43 @@ pub(crate) struct Hit {
     pub(crate) window_id: u64,
     pub(crate) surface: WlSurface,
     pub(crate) origin: Point<i32, Logical>,
+    /// The point that was hit, in the space `origin` is in. It is the screen point, except in a
+    /// window drawn smaller than it is.
+    pub(crate) at: (f64, f64),
+}
+
+impl Window {
+    /// Whether the window is drawn smaller than it really is.
+    pub(super) fn shrunk(&self) -> bool {
+        self.shown != self.rect
+    }
+
+    /// The point of the window's own space that appears at a point of the screen.
+    pub(super) fn own_point(&self, x: f64, y: f64) -> (f64, f64) {
+        if !self.shrunk() {
+            return (x, y);
+        }
+        let scale = f64::from(self.rect.width) / f64::from(self.shown.width.max(1));
+        (
+            f64::from(self.rect.x) + (x - f64::from(self.shown.x)) * scale,
+            f64::from(self.rect.y) + (y - f64::from(self.shown.y)) * scale,
+        )
+    }
+
+    /// Where a rectangle of the window's own space appears on screen.
+    pub(super) fn on_screen(&self, rect: Rect) -> Rect {
+        if !self.shrunk() {
+            return rect;
+        }
+        let scale = f64::from(self.shown.width) / f64::from(self.rect.width.max(1));
+        let scaled = |v: i32| (f64::from(v) * scale).round() as i32;
+        Rect {
+            x: self.shown.x + scaled(rect.x - self.rect.x),
+            y: self.shown.y + scaled(rect.y - self.rect.y),
+            width: scaled(rect.width),
+            height: scaled(rect.height),
+        }
+    }
 }
 
 pub(super) struct Settle {
@@ -218,6 +258,7 @@ pub(crate) struct State {
     pub(super) active_workspace: u32,
     pub(super) workspace_names: BTreeMap<u32, String>,
     pub(super) visible_rows: u32,
+    pub(super) row_policy: RowPolicy,
     pub(super) row_scroll_x: BTreeMap<u32, i32>,
     /// Most-recently-focused window ids (last = most recent); closing a window or dialog
     /// returns focus to where the person was, not to whatever was created last.
@@ -346,6 +387,10 @@ impl State {
             active_workspace: 1,
             workspace_names: BTreeMap::new(),
             visible_rows: 1,
+            row_policy: match std::env::var("AGENT_WM_ROWS") {
+                Ok(text) if !text.is_empty() => RowPolicy::parse(&text).map_err(|e| format!("AGENT_WM_ROWS: {e}"))?,
+                _ => RowPolicy::default(),
+            },
             row_scroll_x: BTreeMap::new(),
             focus_history: Vec::new(),
             fullscreen_window: None,
@@ -516,7 +561,7 @@ impl State {
                         .unwrap();
                     (attributes.title.clone(), attributes.app_id.clone())
                 });
-                let Rect { x, y, width, height } = window.rect;
+                let Rect { x, y, width, height } = window.shown;
                 WindowInfo {
                     id: window.id,
                     title,

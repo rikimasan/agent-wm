@@ -37,15 +37,16 @@ impl Button {
 
 impl State {
     pub(crate) fn move_pointer(&mut self, x: f64, y: f64) {
-        let focus = self
-            .hit_test(x, y)
-            .map(|hit| (hit.surface, hit.origin.to_f64()));
+        let hit = self.hit_test(x, y);
+        // The pointer's position in the space the surface under it is laid out in.
+        let location = hit.as_ref().map_or((x, y), |hit| hit.at);
+        let focus = hit.map(|hit| (hit.surface, hit.origin.to_f64()));
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
             focus,
             &MotionEvent {
-                location: (x, y).into(),
+                location: location.into(),
                 serial: SERIAL_COUNTER.next_serial(),
                 time: self.time(),
             },

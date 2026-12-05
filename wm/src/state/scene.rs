@@ -171,10 +171,16 @@ impl State {
         if x < 0.0 || y < 0.0 || x >= f64::from(self.size.0) || y >= f64::from(self.size.1) {
             return None;
         }
+        let (screen_x, screen_y) = (x, y);
         for (window, layer, popup) in self.scene_layers(None).into_iter().rev() {
-            if !popup && !window.rect.contains(x, y) {
+            // A row drawn smaller is only looked at, unless such rows take input.
+            if window.shrunk() && !self.row_policy.shrunk_input {
                 continue;
             }
+            if !popup && !window.shown.contains(screen_x, screen_y) {
+                continue;
+            }
+            let (x, y) = window.own_point(screen_x, screen_y);
             let pixels = &self.pixels[&layer.surface.id()];
             let size = pixels.size();
             let local_x = x - f64::from(layer.origin.x);
@@ -204,6 +210,7 @@ impl State {
                     window_id: window.id,
                     surface: layer.surface,
                     origin: layer.origin,
+                    at: (x, y),
                 });
             }
         }
@@ -289,10 +296,10 @@ impl State {
             w.surface.parent().is_some() && self.mapped(&w.surface) && !w.meta.docked
         }) {
             if let Some(tex) = self.surface_cache.get(&window.id) {
-                frame.blit_rgba_clipped(&tex.rgba, tex.width, tex.height, window.rect, Rect::full(self.size));
+                frame.blit_rgba_clipped(&tex.rgba, tex.width, tex.height, window.shown, Rect::full(self.size));
             }
             if self.focused == Some(window.id) {
-                frame.focus_border(Some(window.rect), self.last_actor);
+                frame.focus_border(Some(window.shown), self.last_actor);
             }
         }
         for window in self
@@ -306,6 +313,18 @@ impl State {
                 }
                 let pixels = &self.pixels[&layer.surface.id()];
                 let loc = add_points(layer.origin, pixels.offset);
+                if window.shrunk() {
+                    // A menu of a window drawn smaller is drawn as much smaller, where input
+                    // reaches it; where it does not, the menu could not be used and is left out.
+                    if self.row_policy.shrunk_input {
+                        let size = pixels.size();
+                        let mut own = Frame::new(size.w.max(1) as u32, size.h.max(1) as u32);
+                        own.draw(&pixels.pixels, (0, 0).into(), pixels.scale, pixels.transform, None);
+                        let place = window.on_screen(Rect { x: loc.x, y: loc.y, width: size.w, height: size.h });
+                        frame.blit_rgba_scaled(&own.rgba, own.width, own.height, place);
+                    }
+                    continue;
+                }
                 frame.draw(&pixels.pixels, loc, pixels.scale, pixels.transform, None);
             }
         }

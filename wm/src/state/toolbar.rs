@@ -20,6 +20,25 @@ use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use super::{PendingSpawn, State, Window};
 
+/// Where the layout puts a window.
+#[derive(Clone, Copy)]
+struct Placement {
+    /// The window's own geometry: the size it is told to be, and where it sits in its row's
+    /// layout space.
+    rect: Rect,
+    /// Whether it has its row to itself.
+    alone: bool,
+    /// Where it appears on screen. Differs from `rect` only in a row drawn smaller.
+    shown: Rect,
+}
+
+impl Placement {
+    /// A window drawn at its own size.
+    fn at(rect: Rect, alone: bool) -> Self {
+        Self { rect, alone, shown: rect }
+    }
+}
+
 /// xdg_wm_base version that introduced the tiled states.
 const TILED_STATES_SINCE: u32 = 2;
 const TILED_EDGES: [xdg_toplevel::State; 4] = [
@@ -187,7 +206,7 @@ impl State {
                     .unwrap_or(0)
             })
             .collect();
-        compute_zoomed_rows(self.work_area(), &workspaces, &min_heights, self.active_workspace, vis, 10)
+        compute_zoomed_rows(self.work_area(), &workspaces, &min_heights, self.row_policy.fit, self.active_workspace, vis, 10)
     }
 
     pub(super) fn toolbar(&self) -> Vec<ToolbarItem> {
@@ -240,12 +259,11 @@ impl State {
     /// Where every window goes: its rectangle and whether it has its row to itself, plus each
     /// row's horizontal scroll. `joining` is a window about to appear, placed as if it already
     /// had, so it can be told its size before it draws its first frame.
-    fn plan_layout(&self, joining: Option<u64>) -> (std::collections::HashMap<u64, (Rect, bool)>, Vec<(u32, i32)>) {
+    fn plan_layout(&self, joining: Option<u64>) -> (std::collections::HashMap<u64, Placement>, Vec<(u32, i32)>) {
         let present = |w: &Window| self.mapped(&w.surface) || joining == Some(w.id);
         let mut scrolls = Vec::new();
         let gap = if self.has_workspace_chrome() { 8 } else { 4 };
-        let mut rect_by_id: std::collections::HashMap<u64, (Rect, bool)> =
-            std::collections::HashMap::new();
+        let mut rect_by_id: std::collections::HashMap<u64, Placement> = std::collections::HashMap::new();
 
         if self.has_workspace_chrome() {
             let bands = self.visible_row_bands();
@@ -267,23 +285,24 @@ impl State {
                 if row_wins.is_empty() {
                     continue;
                 }
+                let space = band.layout_space();
                 if let Some(fs_id) = self.fullscreen_window {
                     if row_wins.iter().any(|(id, _)| *id == fs_id) {
-                        rect_by_id.insert(fs_id, (band.content, true));
+                        rect_by_id.insert(fs_id, Placement { rect: space, alone: true, shown: band.content });
                         continue;
                     }
                 }
                 let columns: Vec<Column> = row_wins.iter().map(|(_, column)| *column).collect();
                 let mut scroll_x = self.row_scroll_x.get(&band.workspace_id).copied().unwrap_or(0);
-                let (mut rects, max_scroll) = compute_row_strip(band.content, &columns, scroll_x, gap);
+                let (mut rects, max_scroll) = compute_row_strip(space, &columns, scroll_x, gap);
                 scroll_x = scroll_x.clamp(0, max_scroll);
                 // Keep focused window framed cleanly inside its row strip (for a focused dialog,
                 // its parent window).
                 if let Some(fid) = self.focused.map(|f| self.dialog_parent(f).unwrap_or(f)) {
                     if let Some(pos) = row_wins.iter().position(|(id, _)| *id == fid) {
                         let r = rects[pos];
-                        let left_bound = band.content.x;
-                        let right_bound = band.content.x + band.content.width;
+                        let left_bound = space.x;
+                        let right_bound = space.x + space.width;
                         let mut delta = 0i32;
                         if r.x < left_bound {
                             delta = r.x - left_bound;
@@ -292,7 +311,7 @@ impl State {
                         }
                         if delta != 0 {
                             scroll_x = (scroll_x + delta).clamp(0, max_scroll);
-                            let (shifted, _) = compute_row_strip(band.content, &columns, scroll_x, gap);
+                            let (shifted, _) = compute_row_strip(space, &columns, scroll_x, gap);
                             rects = shifted;
                         }
                     }
@@ -300,7 +319,7 @@ impl State {
                 scrolls.push((band.workspace_id, scroll_x));
                 let is_single_full = row_wins.len() == 1 && bands.len() == 1;
                 for ((id, _), rect) in row_wins.into_iter().zip(rects.into_iter()) {
-                    rect_by_id.insert(id, (rect, is_single_full));
+                    rect_by_id.insert(id, Placement { rect, alone: is_single_full, shown: band.on_screen(rect) });
                 }
             }
             // Dialogs float at their own size, centered over their parent, inside the work area.
@@ -328,12 +347,10 @@ impl State {
                 for (id, parent, (nw, nh)) in dialogs {
                     let width = nw.clamp(120, (area.width * 95 / 100).max(120));
                     let height = nh.clamp(80, (area.height * 95 / 100).max(80));
-                    let anchor = parent
-                        .and_then(|p| rect_by_id.get(&p).map(|(r, _)| *r))
-                        .unwrap_or(area);
+                    let anchor = parent.and_then(|p| rect_by_id.get(&p).map(|placed| placed.shown)).unwrap_or(area);
                     let x = (anchor.x + (anchor.width - width) / 2).clamp(area.x, area.x + area.width - width);
                     let y = (anchor.y + (anchor.height - height) / 2).clamp(area.y, area.y + area.height - height);
-                    rect_by_id.insert(id, (Rect { x, y, width, height }, false));
+                    rect_by_id.insert(id, Placement::at(Rect { x, y, width, height }, false));
                 }
             }
         } else {
@@ -353,7 +370,7 @@ impl State {
             let rects = compute_rects_in(effective_mode, work_area, active_ids.len(), gap);
             let maximized = effective_mode == LayoutMode::Stack || active_ids.len() <= 1;
             for (id, rect) in active_ids.into_iter().zip(rects.into_iter()) {
-                rect_by_id.insert(id, (rect, maximized));
+                rect_by_id.insert(id, Placement::at(rect, maximized));
             }
         }
         (rect_by_id, scrolls)
@@ -373,13 +390,14 @@ impl State {
             if !window.surface.alive() || !self.pixels.contains_key(&window.surface.wl_surface().id()) {
                 continue;
             }
-            let (rect, is_max) = if window.meta.docked {
-                (drawer, true)
-            } else if let Some(&pair) = rect_by_id.get(&window.id) {
-                pair
+            let Placement { rect, alone: is_max, shown } = if window.meta.docked {
+                Placement::at(drawer, true)
+            } else if let Some(&placed) = rect_by_id.get(&window.id) {
+                placed
             } else {
                 continue;
             };
+            window.shown = shown;
             let resized = window.rect.width != rect.width || window.rect.height != rect.height;
             window.rect = rect;
             if resized {
@@ -407,8 +425,8 @@ impl State {
     /// Gives a window that is about to appear the size its place in the layout will have, so its
     /// first frame is already the right size.
     pub(super) fn size_before_first_frame(&self, window_id: u64, surface: &ToplevelSurface) {
-        if let Some(&(rect, alone)) = self.plan_layout(Some(window_id)).0.get(&window_id) {
-            fix_size(surface, rect, alone);
+        if let Some(placed) = self.plan_layout(Some(window_id)).0.get(&window_id) {
+            fix_size(surface, placed.rect, placed.alone);
         }
     }
 

@@ -341,6 +341,7 @@ impl XdgShellHandler for State {
             id,
             surface,
             rect,
+            shown: rect,
             surface_rev: 1,
             meta,
             pid: client_pid,

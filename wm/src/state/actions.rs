@@ -24,7 +24,7 @@ use harness_core::now_ms;
 use crate::{
     drawer::NATIVE_DRAWER_ID,
     input,
-    layout::{LayoutMode, WindowMeta, TOP_BAR_HEIGHT},
+    layout::{LayoutMode, Rect, WindowMeta, TOP_BAR_HEIGHT},
     render,
     rpc::{self, Actor, Operation, Reply, ReplySender, Request},
     viewer::Click,
@@ -61,7 +61,8 @@ impl State {
     fn resolve_point(&self, window_id: Option<u64>, x: f64, y: f64) -> Result<(f64, f64), String> {
         if let Some(id) = window_id {
             let win = self.window(id)?;
-            return Ok((f64::from(win.rect.x) + x, f64::from(win.rect.y) + y));
+            let on_screen = win.on_screen(Rect { x: win.rect.x + x.round() as i32, y: win.rect.y + y.round() as i32, width: 0, height: 0 });
+            return Ok((f64::from(on_screen.x), f64::from(on_screen.y)));
         }
         Ok((x, y))
     }
@@ -461,6 +462,13 @@ impl State {
                                 self.relayout();
                                 return Ok(json!({ "activeRow": band.workspace_id }));
                             }
+                        }
+                        // A row drawn smaller is an overview unless such rows take input: clicking
+                        // it shows that row alone, at full size.
+                        if band.scale < 1.0 && !self.row_policy.shrunk_input && band.content.contains(x, y) {
+                            self.visible_rows = 1;
+                            self.switch_workspace(band.workspace_id);
+                            return Ok(json!({ "focusedRow": band.workspace_id, "visibleRows": 1 }));
                         }
                         if band.content.contains(x, y) && band.window_count == 0 {
                             if !multi_row {
