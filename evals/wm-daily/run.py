@@ -2,9 +2,10 @@
 """Run a suite of desktop workflows: fresh agent-wm per workflow, blind actor, deterministic verify.
 
 Usage: run.py [--suite DIR] [--runtime codex[,claude,agy]] [--model gpt-6.1-terra] [--only id,id]
-              [--port 8088] [--name default] [--repeat N] [--no-zoom]
+              [--port 8088] [--name default] [--repeat N] [--no-zoom] [--effort low|medium|high|xhigh]
 --repeat runs each workflow N times and reports medians and spread; --no-zoom hides wm-act zoom
-from the actor, for comparing runs with and without it.
+from the actor, for comparing runs with and without it. --effort sets the actor's reasoning effort
+(blind-check's default when omitted).
 Several runtimes run in parallel, each on its own desktop (workspace eval-<runtime>, port 8088+i).
 A suite is a folder with workflows.json, fixtures.sh, verify.py and optionally assets/ (copied into
 the desktop at /tmp/fixture-assets before fixtures.sh runs). The default suite is this folder
@@ -56,6 +57,7 @@ def main():
     ap.add_argument("--name", default="default")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--no-zoom", action="store_true")
+    ap.add_argument("--effort", default="")
     a = ap.parse_args()
     suite = os.path.abspath(a.suite)
     runtimes = [r for r in a.runtime.split(",") if r]
@@ -76,6 +78,8 @@ def main():
             cmd += ["--model", a.model]
         if a.no_zoom:
             cmd += ["--no-zoom"]
+        if a.effort:
+            cmd += ["--effort", a.effort]
         # The suite's verify.py finds this run's desktop by name.
         r = sh(cmd, timeout=900, env={**os.environ, "AGENT_WM_NAME": a.name})
         raw = r.stdout
@@ -98,6 +102,7 @@ def main():
             "elapsedMs": d.get("elapsedMs"),
             "timedOut": d.get("timedOut"),
             "model": d.get("model"),
+            "effort": d.get("effort"),
             "trace": (d.get("trace") or {}).get("flamegraphPath"),
             "zooms": sum(1 for x in ((d.get("surface") or {}).get("actionLog") or []) if x.get("op") == "zoom"),
             "rep": rep_i + 1,
@@ -108,7 +113,7 @@ def main():
     out_dir = (os.path.join(ROOT, "evals", "results", os.path.basename(suite)) if inside_repo
                else os.path.join(suite, "results"))
     os.makedirs(out_dir, exist_ok=True)
-    arm = "nozoom" if a.no_zoom else "zoom"
+    arm = ("nozoom" if a.no_zoom else "zoom") + (f"-{a.effort}" if a.effort else "")
     out = os.path.join(out_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{a.runtime}-{arm}.json")
     json.dump({"runtime": a.runtime, "arm": arm, "repeat": a.repeat, "rows": rows}, open(out, "w"), indent=2)
     print_summary(rows)
@@ -144,6 +149,8 @@ def run_parallel(a, runtimes):
                 "--repeat", str(a.repeat)]
         if a.no_zoom:
             args += ["--no-zoom"]
+        if a.effort:
+            args += ["--effort", a.effort]
         if a.only:
             args += ["--only", a.only]
         if a.model:

@@ -40,13 +40,19 @@ use serde_json::{json, Value};
 
 const VALID_RUNTIMES: [&str; 6] = ["agy", "codex", "claude", "pi", "opencode", "gemini"];
 
-fn default_consumer_model(rt: &str) -> &'static str {
+/// Reasoning effort every actor runs at unless `--effort` says otherwise, so runtimes are
+/// compared like for like and results don't shift when a CLI changes its own default.
+const DEFAULT_EFFORT: &str = "low";
+const EFFORT_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+fn default_consumer_model(rt: &str, effort: &str) -> String {
     match rt {
-        "agy" => "gemini-4-hydrogen-low",
-        "codex" => "gpt-6.1-terra",
+        // agy has no separate effort setting for these models: it is part of the model name.
+        "agy" => format!("gemini-4-hydrogen-{effort}"),
+        "codex" => "gpt-6.1-terra".into(),
         // Pinned like the others, so results don't shift when the account's default model changes.
-        "claude" => "claude-sonnet-5-5",
-        _ => "",
+        "claude" => "claude-sonnet-5-5".into(),
+        _ => String::new(),
     }
 }
 
@@ -95,12 +101,13 @@ fn actor_ready(rt: &str) -> bool {
 fn select_consumer_runtime(
     requested_rt: Option<&str>,
     requested_model: Option<&str>,
+    effort: &str,
 ) -> (String, String, Option<String>, &'static str) {
     let caller = detect_caller_runtime();
     let req_model = requested_model.unwrap_or("").trim();
     if let Some(rt) = requested_rt.map(str::trim).filter(|s| !s.is_empty()) {
         let m = if req_model.is_empty() {
-            default_consumer_model(rt).to_string()
+            default_consumer_model(rt, effort)
         } else {
             req_model.to_string()
         };
@@ -124,7 +131,7 @@ fn select_consumer_runtime(
     };
     let reason = if caller.is_some() { "auto-cross-family" } else { "auto-default" };
     let rt = order.into_iter().find(|rt| actor_ready(rt)).unwrap_or(order[0]);
-    (rt.to_string(), default_consumer_model(rt).to_string(), caller, reason)
+    (rt.to_string(), default_consumer_model(rt, effort), caller, reason)
 }
 
 fn print_help() {
@@ -153,6 +160,7 @@ Not for:
 Options:
   --runtime <id>        Actor runtime: codex, claude or agy, run in its own container (default: a different family from the caller)
   --model <name>        Model ID (default: auto-selected for consumer runtime)
+  --effort <level>      Reasoning effort: low, medium, high or xhigh (default: low)
   --timeout <sec>       Max wall-clock seconds (default: 180)
   --viewport <WxH>      Viewport for surface mode (default: 1280x800)
   --terminal            Run the surface command inside the foot terminal
@@ -1434,6 +1442,7 @@ fn harvest_codex_rollout(thread_id: &str, dest: &Path, codex_home: &Path) -> boo
 fn build_headless_cmd(
     runtime: &str,
     model: &str,
+    effort: &str,
     prompt: &str,
     initial_image: Option<&Path>,
 ) -> (String, Vec<String>) {
@@ -1445,7 +1454,7 @@ fn build_headless_cmd(
                 "--skip-git-repo-check".into(),
                 "--ignore-user-config".into(),
                 "-c".into(),
-                "model_reasoning_effort=\"low\"".into(),
+                format!("model_reasoning_effort=\"{effort}\""),
                 "-c".into(),
                 "model_reasoning_summary=\"detailed\"".into(),
                 "--dangerously-bypass-approvals-and-sandbox".into(),
@@ -1475,6 +1484,8 @@ fn build_headless_cmd(
                 "--setting-sources".into(),
                 "".into(),
                 "--strict-mcp-config".into(),
+                "--effort".into(),
+                effort.into(),
             ];
             if !model.is_empty() {
                 args.push("--model".into());
@@ -1698,6 +1709,8 @@ fn main() {
     let mut repo_dir = String::new();
     let mut requested_rt = String::new();
     let mut requested_model = String::new();
+    let mut effort = DEFAULT_EFFORT.to_string();
+    let mut effort_given = false;
     let mut timeout_sec: u64 = 180;
     let mut viewport = "1280x800".to_string();
     let mut verify_cmd = String::new();
@@ -1768,6 +1781,10 @@ fn main() {
             }
             "--runtime" => requested_rt = next_val(&mut i, a),
             "--model" => requested_model = next_val(&mut i, a),
+            "--effort" => {
+                effort = next_val(&mut i, a);
+                effort_given = true;
+            }
             "--timeout" => {
                 timeout_sec = next_val(&mut i, a).parse::<u64>().unwrap_or(180).max(10);
             }
@@ -1787,6 +1804,10 @@ fn main() {
         i += 1;
     }
 
+    if !EFFORT_LEVELS.contains(&effort.as_str()) {
+        eprintln!("Unknown effort \"{effort}\". Available: {}", EFFORT_LEVELS.join(", "));
+        process::exit(2);
+    }
     if !requested_rt.is_empty() && !VALID_RUNTIMES.contains(&requested_rt.as_str()) {
         eprintln!("Unknown runtime \"{requested_rt}\". Available: {}", VALID_RUNTIMES.join(", "));
         process::exit(2);
@@ -1795,7 +1816,20 @@ fn main() {
     let (runtime, model, caller_runtime, selection_reason) = select_consumer_runtime(
         (!requested_rt.is_empty()).then_some(requested_rt.as_str()),
         (!requested_model.is_empty()).then_some(requested_model.as_str()),
+        &effort,
     );
+    // agy's effort is the suffix of its model name, so an explicit model decides it.
+    if runtime == "agy" && !requested_model.is_empty() {
+        if effort_given {
+            eprintln!("blind-check error: agy's effort is part of its model name; pass --model or --effort, not both");
+            process::exit(2);
+        }
+        effort = EFFORT_LEVELS
+            .iter()
+            .find(|level| model.ends_with(&format!("-{level}")))
+            .map(|level| level.to_string())
+            .unwrap_or_default();
+    }
     // Fail before any container starts: unsupported actor runtimes, or one with no credential.
     if !ACTOR_RUNTIMES.contains(&runtime.as_str()) {
         eprintln!(
@@ -1926,6 +1960,7 @@ fn main() {
             "mode": mode,
             "runtime": runtime,
             "model": model,
+            "effort": effort,
             "selectionReason": selection_reason,
             "tasksCount": tasks.len(),
             "isolatedWorkspace": iso_dir,
@@ -1943,7 +1978,7 @@ fn main() {
     let initial_image = (mode == "surface" && iso_dir.join("screen.png").is_file())
         .then(|| PathBuf::from(format!("{ACTOR_WORKSPACE}/screen.png")));
     let (cmd_bin, cmd_args) =
-        build_headless_cmd(&runtime, &model, &prompt, initial_image.as_deref());
+        build_headless_cmd(&runtime, &model, &effort, &prompt, initial_image.as_deref());
     let actor_home = match prepare_actor_home(&runtime) {
         Ok(h) => h,
         Err(e) => {
@@ -2236,6 +2271,7 @@ fn main() {
             "mode": mode,
             "runtime": runtime,
             "model": model,
+            "effort": effort,
             "selectionReason": selection_reason,
             "elapsedMs": elapsed_ms,
             "exitCode": exit_code,
