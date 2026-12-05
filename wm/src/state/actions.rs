@@ -463,12 +463,22 @@ impl State {
                                 return Ok(json!({ "activeRow": band.workspace_id }));
                             }
                         }
-                        // A row drawn smaller is an overview unless such rows take input: clicking
-                        // it shows that row alone, at full size.
-                        if band.scale < 1.0 && !self.row_policy.shrunk_input && band.content.contains(x, y) {
+                        // Several rows shown together are an overview: clicking one shows it alone
+                        // at full size, on the window that was clicked.
+                        if multi_row && band.content.contains(x, y) && band.window_count > 0 {
+                            let clicked = self
+                                .windows
+                                .iter()
+                                .rev()
+                                .find(|w| w.workspace == band.workspace_id && self.mapped(&w.surface) && w.shown.contains(x, y))
+                                .map(|w| w.id);
                             self.visible_rows = 1;
                             self.switch_workspace(band.workspace_id);
-                            return Ok(json!({ "focusedRow": band.workspace_id, "visibleRows": 1 }));
+                            if let Some(id) = clicked {
+                                self.focus_mapped(id);
+                                self.relayout();
+                            }
+                            return Ok(json!({ "focusedRow": band.workspace_id, "visibleRows": 1, "window": clicked }));
                         }
                         if band.content.contains(x, y) && band.window_count == 0 {
                             if !multi_row {

@@ -962,12 +962,6 @@ fn launch_backend(
                     dargs.push(format!("TZ={tz}"));
                 }
             }
-            // Experimental: how rows behave when several are shown (see the compositor's
-            // `RowPolicy`), passed through so the options can be compared.
-            if let Ok(rows) = env::var("AGENT_WM_ROWS") {
-                dargs.push("-e".into());
-                dargs.push(format!("AGENT_WM_ROWS={rows}"));
-            }
             dargs.extend([
                 "--name".into(),
                 cname,

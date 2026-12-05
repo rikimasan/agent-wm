@@ -192,21 +192,7 @@ impl State {
         let workspaces = self.workspaces_summary();
         let total = workspaces.len().max(1) as u32;
         let vis = self.visible_rows.clamp(1, total);
-        // The least height each row's windows say they can be drawn in.
-        let min_heights: Vec<i32> = workspaces
-            .iter()
-            .map(|ws| {
-                self.windows
-                    .iter()
-                    .filter(|w| {
-                        !w.meta.docked && w.workspace == ws.id && w.surface.parent().is_none() && self.mapped(&w.surface)
-                    })
-                    .map(|w| self.min_size(w.surface.wl_surface()).1)
-                    .max()
-                    .unwrap_or(0)
-            })
-            .collect();
-        compute_zoomed_rows(self.work_area(), &workspaces, &min_heights, self.row_policy.fit, self.active_workspace, vis, 10)
+        compute_zoomed_rows(self.work_area(), &workspaces, self.active_workspace, vis, 10)
     }
 
     pub(super) fn toolbar(&self) -> Vec<ToolbarItem> {
@@ -267,6 +253,7 @@ impl State {
 
         if self.has_workspace_chrome() {
             let bands = self.visible_row_bands();
+            let mut band_of: std::collections::HashMap<u64, &RowBand> = std::collections::HashMap::new();
             for band in &bands {
                 let row_wins: Vec<(u64, Column)> = self
                     .windows
@@ -285,10 +272,12 @@ impl State {
                 if row_wins.is_empty() {
                     continue;
                 }
-                let space = band.layout_space();
+                // Always the row's full-size area, however small the row is drawn.
+                let space = band.full;
                 if let Some(fs_id) = self.fullscreen_window {
                     if row_wins.iter().any(|(id, _)| *id == fs_id) {
-                        rect_by_id.insert(fs_id, Placement { rect: space, alone: true, shown: band.content });
+                        rect_by_id.insert(fs_id, Placement { rect: space, alone: true, shown: band.on_screen(space) });
+                        band_of.insert(fs_id, band);
                         continue;
                     }
                 }
@@ -320,38 +309,31 @@ impl State {
                 let is_single_full = row_wins.len() == 1 && bands.len() == 1;
                 for ((id, _), rect) in row_wins.into_iter().zip(rects.into_iter()) {
                     rect_by_id.insert(id, Placement { rect, alone: is_single_full, shown: band.on_screen(rect) });
+                    band_of.insert(id, band);
                 }
             }
             // Dialogs float at their own size, centered over their parent, inside the work area.
-            let area = bands.iter().fold(None::<Rect>, |acc, b| {
-                let r = Rect { x: b.content.x, y: b.header.map_or(b.content.y, |h| h.y), width: b.content.width, height: b.content.y + b.content.height - b.header.map_or(b.content.y, |h| h.y) };
-                Some(match acc {
-                    None => r,
-                    Some(a) => {
-                        let x = a.x.min(r.x);
-                        let y = a.y.min(r.y);
-                        Rect { x, y, width: (a.x + a.width).max(r.x + r.width) - x, height: (a.y + a.height).max(r.y + r.height) - y }
-                    }
+            // Like their parent they are placed in its row's full-size layout, and drawn as
+            // much smaller as that row is.
+            let area = self.work_area();
+            let dialogs: Vec<(u64, Option<u64>, (i32, i32))> = self
+                .windows
+                .iter()
+                .filter(|w| !w.meta.docked && w.surface.parent().is_some() && present(w))
+                .map(|w| {
+                    let natural = self.natural_size(w.surface.wl_surface()).unwrap_or((640, 420));
+                    (w.id, self.dialog_parent(w.id), natural)
                 })
-            });
-            if let Some(area) = area {
-                let dialogs: Vec<(u64, Option<u64>, (i32, i32))> = self
-                    .windows
-                    .iter()
-                    .filter(|w| !w.meta.docked && w.surface.parent().is_some() && present(w))
-                    .map(|w| {
-                        let natural = self.natural_size(w.surface.wl_surface()).unwrap_or((640, 420));
-                        (w.id, self.dialog_parent(w.id), natural)
-                    })
-                    .collect();
-                for (id, parent, (nw, nh)) in dialogs {
-                    let width = nw.clamp(120, (area.width * 95 / 100).max(120));
-                    let height = nh.clamp(80, (area.height * 95 / 100).max(80));
-                    let anchor = parent.and_then(|p| rect_by_id.get(&p).map(|placed| placed.shown)).unwrap_or(area);
-                    let x = (anchor.x + (anchor.width - width) / 2).clamp(area.x, area.x + area.width - width);
-                    let y = (anchor.y + (anchor.height - height) / 2).clamp(area.y, area.y + area.height - height);
-                    rect_by_id.insert(id, Placement::at(Rect { x, y, width, height }, false));
-                }
+                .collect();
+            for (id, parent, (nw, nh)) in dialogs {
+                let width = nw.clamp(120, (area.width * 95 / 100).max(120));
+                let height = nh.clamp(80, (area.height * 95 / 100).max(80));
+                let anchor = parent.and_then(|p| rect_by_id.get(&p).map(|placed| placed.rect)).unwrap_or(area);
+                let x = (anchor.x + (anchor.width - width) / 2).clamp(area.x, area.x + area.width - width);
+                let y = (anchor.y + (anchor.height - height) / 2).clamp(area.y, area.y + area.height - height);
+                let rect = Rect { x, y, width, height };
+                let shown = parent.and_then(|p| band_of.get(&p)).map_or(rect, |band| band.on_screen(rect));
+                rect_by_id.insert(id, Placement { rect, alone: false, shown });
             }
         } else {
             // Headless / chrome-less mode (e.g. single app `blind-check surface --url`): preserve classic tiling.

@@ -335,7 +335,7 @@ pub(crate) fn paint_rows_view(
                 [0x0e, 0x13, 0x1c, 0xff],
             );
             if let Some(tex) = surfaces.get(&win.id) {
-                frame.blit_rgba_clipped(
+                frame.blit_rgba_smooth(
                     &tex.rgba,
                     tex.width,
                     tex.height,

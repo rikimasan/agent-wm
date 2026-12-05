@@ -31,79 +31,22 @@ pub(crate) struct RowBand {
     pub term_btn: Option<Rect>,
     /// Content area where this row's horizontal strip of windows sits.
     pub content: Rect,
-    /// How large the row's windows are drawn: 1 at full size, less when the row is shown
-    /// smaller than its windows really are (see `RowFit::Shrink`).
+    /// The area the row has when shown alone. Its windows are always laid out in this, so they
+    /// never change size when more rows are shown: the row is only drawn smaller, as an overview.
+    pub full: Rect,
+    /// How large the row is drawn: 1 when shown alone, less in the overview.
     pub scale: f32,
 }
 
 impl RowBand {
-    /// The space the row's windows are laid out in. It is `content` unless the row is drawn
-    /// smaller, when it is as much larger as the row is shrunk.
-    pub(crate) fn layout_space(&self) -> Rect {
-        Rect {
-            width: (self.content.width as f32 / self.scale).round() as i32,
-            height: (self.content.height as f32 / self.scale).round() as i32,
-            ..self.content
-        }
-    }
-
-    /// Where a rectangle of the layout space appears on screen.
+    /// Where a rectangle of the row's full-size layout appears on screen.
     pub(crate) fn on_screen(&self, rect: Rect) -> Rect {
         let scaled = |v: i32| (v as f32 * self.scale).round() as i32;
         Rect {
-            x: self.content.x + scaled(rect.x - self.content.x),
-            y: self.content.y + scaled(rect.y - self.content.y),
+            x: self.content.x + scaled(rect.x - self.full.x),
+            y: self.content.y + scaled(rect.y - self.full.y),
             width: scaled(rect.width),
             height: scaled(rect.height),
-        }
-    }
-}
-
-/// What a row does when it has less height than its windows need.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum RowFit {
-    /// Its windows are resized to whatever height the row has.
-    Resize,
-    /// Its windows keep the height they need and the row is drawn smaller, as if the screen had
-    /// grown. They need `comfortable` of the screen's height, or their own minimum if that is
-    /// more.
-    Shrink { comfortable: f32 },
-}
-
-/// How rows behave when several are shown at once. Experimental: set with `AGENT_WM_ROWS` so
-/// the options can be compared; the losing ones are to be removed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct RowPolicy {
-    pub fit: RowFit,
-    /// Whether a row drawn smaller still takes clicks and typing. If not, clicking it shows
-    /// that row alone at full size.
-    pub shrunk_input: bool,
-}
-
-impl Default for RowPolicy {
-    fn default() -> Self {
-        Self { fit: RowFit::Resize, shrunk_input: false }
-    }
-}
-
-impl RowPolicy {
-    /// Parses `resize`, `shrink` (below the windows' minimum) or `shrink:<fraction>` (below that
-    /// fraction of the screen's height), optionally followed by `,live`.
-    pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        let (fit, input) = text.split_once(',').unwrap_or((text, ""));
-        let fit = match fit.split_once(':') {
-            None if fit == "resize" => RowFit::Resize,
-            None if fit == "shrink" => RowFit::Shrink { comfortable: 0.0 },
-            Some(("shrink", fraction)) => match fraction.parse::<f32>() {
-                Ok(comfortable) if (0.0..=1.0).contains(&comfortable) => RowFit::Shrink { comfortable },
-                _ => return Err(format!("shrink:{fraction}: expected a fraction between 0 and 1")),
-            },
-            _ => return Err(format!("{fit:?}: expected resize, shrink or shrink:<fraction>")),
-        };
-        match input {
-            "" => Ok(Self { fit, shrunk_input: false }),
-            "live" => Ok(Self { fit, shrunk_input: true }),
-            other => Err(format!("{other:?}: expected live")),
         }
     }
 }
@@ -292,39 +235,9 @@ const MIN_ROW_HEIGHT: i32 = 80;
 /// What a row's header takes from its band when several rows are shown.
 const ROW_HEADER_SPACE: i32 = ROW_HEADER_HEIGHT + 4;
 
-/// Splits `available` height between rows. Rows share it equally, except that a row whose
-/// windows cannot be drawn in an equal share gets what it needs and the others share the rest.
-/// When the rows' needs do not fit on the screen together, they all get an equal share: nothing
-/// here scrolls vertically, so a row taller than its place would only be cut off elsewhere.
-fn row_heights(available: i32, needs: &[i32]) -> Vec<i32> {
-    let equal = vec![(available / needs.len() as i32).max(MIN_ROW_HEIGHT); needs.len()];
-    let mut heights = equal.clone();
-    let mut sharing: Vec<usize> = (0..needs.len()).collect();
-    let mut left = available;
-    loop {
-        let share = left / sharing.len() as i32;
-        let neediest = sharing.iter().copied().filter(|&i| needs[i] > share).max_by_key(|&i| needs[i]);
-        let Some(row) = neediest else {
-            for &i in &sharing {
-                heights[i] = share;
-            }
-            return heights;
-        };
-        heights[row] = needs[row];
-        left -= needs[row];
-        sharing.retain(|&i| i != row);
-        if sharing.is_empty() || left < MIN_ROW_HEIGHT * sharing.len() as i32 {
-            return equal;
-        }
-    }
-}
-
-/// `min_heights` gives, for each workspace, the least height its windows can be drawn in.
 pub(crate) fn compute_zoomed_rows(
     area: Rect,
     workspaces: &[WorkspaceSummary],
-    min_heights: &[i32],
-    fit: RowFit,
     active_workspace: u32,
     visible_rows: u32,
     gap: i32,
@@ -344,17 +257,7 @@ pub(crate) fn compute_zoomed_rows(
     let slice = &workspaces[start_idx..start_idx + n];
 
     let total_gap = gap * (n.saturating_sub(1) as i32);
-    let header_space = if n > 1 { ROW_HEADER_SPACE } else { 0 };
-    let comfortable = match fit {
-        RowFit::Resize => 0,
-        RowFit::Shrink { comfortable } => (area.height as f32 * comfortable).round() as i32,
-    };
-    // What each row's windows need; an empty row needs nothing.
-    let content_needs: Vec<i32> = (start_idx..start_idx + n)
-        .map(|i| if workspaces[i].window_count == 0 { 0 } else { min_heights.get(i).copied().unwrap_or(0).max(comfortable) })
-        .collect();
-    let needs: Vec<i32> = content_needs.iter().map(|need| if *need > 0 { need + header_space } else { 0 }).collect();
-    let band_heights = row_heights(area.height - total_gap, &needs);
+    let band_h = ((area.height - total_gap) / (n as i32)).max(MIN_ROW_HEIGHT);
     let mut bands = Vec::with_capacity(n);
     let mut y = area.y;
 
@@ -362,7 +265,7 @@ pub(crate) fn compute_zoomed_rows(
         let h = if i + 1 == n {
             (area.y + area.height - y).max(MIN_ROW_HEIGHT)
         } else {
-            band_heights[i]
+            band_h
         };
         let outer = Rect {
             x: area.x,
@@ -400,16 +303,9 @@ pub(crate) fn compute_zoomed_rows(
         } else {
             (None, None, None, outer)
         };
-        // A row that still has less than it needs is drawn smaller, if rows may be. One row
-        // shown alone never is: there is no larger view of it to go to.
-        let need = content_needs[i];
-        let scale = if n > 1 && matches!(fit, RowFit::Shrink { .. }) && need > content.height {
-            content.height as f32 / need as f32
-        } else {
-            1.0
-        };
         bands.push(RowBand {
-            scale,
+            full: area,
+            scale: content.height as f32 / area.height as f32,
             workspace_id: ws.id,
             name: ws.name.clone(),
             window_count: ws.window_count,
@@ -676,36 +572,6 @@ mod tests {
         assert_eq!(found.describe(), "given 706x300 but needs at least 728x374");
     }
 
-    #[test]
-    fn rows_share_the_height_equally_when_each_fits() {
-        assert_eq!(row_heights(840, &[0, 0, 0]), [280, 280, 280]);
-        assert_eq!(row_heights(840, &[200, 280, 0]), [280, 280, 280]);
-    }
-
-    #[test]
-    fn a_row_that_needs_more_than_its_share_takes_it_from_the_others() {
-        assert_eq!(row_heights(840, &[0, 400, 0]), [220, 400, 220]);
-        // Giving one row its need can leave another short of its own; it is then given too.
-        assert_eq!(row_heights(840, &[0, 400, 250]), [190, 400, 250]);
-    }
-
-    #[test]
-    fn rows_whose_needs_do_not_fit_together_share_equally() {
-        assert_eq!(row_heights(840, &[400, 400, 0]), [280, 280, 280]);
-        // A single row is never taller than the screen.
-        assert_eq!(row_heights(840, &[1200]), [840]);
-    }
-
-    #[test]
-    fn a_row_band_is_tall_enough_for_its_windows() {
-        let rows: Vec<WorkspaceSummary> = (1..=3)
-            .map(|id| WorkspaceSummary { id, name: String::new(), window_count: 1, active: id == 1, has_agent: false })
-            .collect();
-        let bands = compute_zoomed_rows(rect(10, 40, 1420, 860), &rows, &[0, 374, 0], RowFit::Resize, 1, 3, 10);
-        assert_eq!(bands.iter().map(|b| b.content.height).collect::<Vec<_>>(), [188, 374, 188]);
-        assert_eq!(bands[2].outer.y + bands[2].outer.height, 900);
-    }
-
     fn three_rows() -> Vec<WorkspaceSummary> {
         (1..=3)
             .map(|id| WorkspaceSummary { id, name: String::new(), window_count: 1, active: id == 1, has_agent: false })
@@ -713,38 +579,27 @@ mod tests {
     }
 
     #[test]
-    fn rows_that_cannot_all_have_what_they_need_are_drawn_smaller() {
-        // Three rows of 250 each, whose windows are kept at 40% of an 860-high screen: 344.
-        let fit = RowFit::Shrink { comfortable: 0.4 };
-        let bands = compute_zoomed_rows(rect(10, 40, 1420, 860), &three_rows(), &[0, 0, 0], fit, 1, 3, 10);
-        let band = &bands[0];
-        assert_eq!(band.content.height, 250);
-        assert!((band.scale - 250.0 / 344.0).abs() < 1e-6);
-        // Its windows are laid out in a space as much larger as the row is shrunk...
-        assert_eq!(band.layout_space(), rect(10, 70, 1954, 344));
-        // ...and one filling that space appears filling the row.
-        assert_eq!(band.on_screen(band.layout_space()), band.content);
+    fn a_row_shown_alone_is_drawn_at_full_size() {
+        let area = rect(10, 40, 1420, 860);
+        let bands = compute_zoomed_rows(area, &three_rows(), 1, 1, 10);
+        assert_eq!(bands.len(), 1);
+        assert_eq!((bands[0].content, bands[0].full, bands[0].scale), (area, area, 1.0));
+        assert_eq!(bands[0].on_screen(rect(724, 40, 706, 860)), rect(724, 40, 706, 860));
     }
 
     #[test]
-    fn rows_are_drawn_at_full_size_when_they_fit_or_may_not_shrink() {
-        let two: Vec<WorkspaceSummary> = three_rows().into_iter().take(2).collect();
-        let fit = RowFit::Shrink { comfortable: 0.4 };
-        assert!(compute_zoomed_rows(rect(10, 40, 1420, 860), &two, &[0, 0], fit, 1, 2, 10).iter().all(|b| b.scale == 1.0));
-        let resized = compute_zoomed_rows(rect(10, 40, 1420, 860), &three_rows(), &[400, 400, 400], RowFit::Resize, 1, 3, 10);
-        assert!(resized.iter().all(|b| b.scale == 1.0));
-        // One row alone is never shrunk, however much it needs.
-        let one: Vec<WorkspaceSummary> = three_rows().into_iter().take(1).collect();
-        assert_eq!(compute_zoomed_rows(rect(10, 40, 1420, 860), &one, &[1200], fit, 1, 1, 10)[0].scale, 1.0);
-    }
-
-    #[test]
-    fn the_row_setting_is_parsed() {
-        assert_eq!(RowPolicy::parse("resize"), Ok(RowPolicy::default()));
-        assert_eq!(RowPolicy::parse("shrink"), Ok(RowPolicy { fit: RowFit::Shrink { comfortable: 0.0 }, shrunk_input: false }));
-        assert_eq!(RowPolicy::parse("shrink:0.4,live"), Ok(RowPolicy { fit: RowFit::Shrink { comfortable: 0.4 }, shrunk_input: true }));
-        assert!(RowPolicy::parse("shrink:2").is_err());
-        assert!(RowPolicy::parse("grow").is_err());
+    fn rows_shown_together_are_the_same_layout_drawn_smaller() {
+        let area = rect(10, 40, 1420, 860);
+        let bands = compute_zoomed_rows(area, &three_rows(), 1, 3, 10);
+        // Three bands of 280 share the 840 left after two gaps; 30 of each is its header.
+        let second = &bands[1];
+        assert_eq!(second.content, rect(10, 360, 1420, 250));
+        assert_eq!(second.full, area);
+        assert!((second.scale - 250.0 / 860.0).abs() < 1e-6);
+        // The row's full-size area appears filling the band's height, from its left edge...
+        assert_eq!(second.on_screen(area), rect(10, 360, 413, 250));
+        // ...and a window in the right half of the row appears beside it, as much smaller.
+        assert_eq!(second.on_screen(rect(724, 40, 706, 860)), rect(218, 360, 205, 250));
     }
 
     fn columns(min_widths: &[i32]) -> Vec<Column> {

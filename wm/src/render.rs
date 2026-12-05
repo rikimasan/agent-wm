@@ -146,6 +146,49 @@ impl Frame {
         self.blit_rgba_clipped(src, src_w, src_h, dst, Rect::full((self.width, self.height)));
     }
 
+    /// Like `blit_rgba_clipped`, but an image drawn smaller than it is has each pixel averaged
+    /// from all the source pixels it covers. Picking one source pixel per output pixel drops
+    /// most of the strokes of small text; averaging keeps it legible in the row overview.
+    pub(crate) fn blit_rgba_smooth(&mut self, src: &[u8], src_w: u32, src_h: u32, dst: Rect, clip: Rect) {
+        if dst.width >= src_w as i32 && dst.height >= src_h as i32 {
+            return self.blit_rgba_clipped(src, src_w, src_h, dst, clip);
+        }
+        if src_w == 0 || src_h == 0 || dst.width <= 0 || dst.height <= 0 {
+            return;
+        }
+        let x0 = dst.x.max(clip.x).max(0);
+        let y0 = dst.y.max(clip.y).max(0);
+        let x1 = dst.x.saturating_add(dst.width).min(clip.x.saturating_add(clip.width)).min(self.width as i32);
+        let y1 = dst.y.saturating_add(dst.height).min(clip.y.saturating_add(clip.height)).min(self.height as i32);
+        // The source pixels one output pixel covers along an axis: at least one.
+        let span = |at: i32, out: i32, source: u32| {
+            let from = (at as u64 * u64::from(source) / out as u64) as usize;
+            let to = ((at as u64 + 1) * u64::from(source) / out as u64) as usize;
+            from..to.max(from + 1).min(source as usize)
+        };
+        for y in y0..y1 {
+            let rows = span(y - dst.y, dst.height, src_h);
+            let dst_row = y as usize * self.width as usize;
+            for x in x0..x1 {
+                let columns = span(x - dst.x, dst.width, src_w);
+                let mut sum = [0u32; 4];
+                for sy in rows.clone() {
+                    let row = sy * src_w as usize;
+                    for sx in columns.clone() {
+                        let si = (row + sx) * 4;
+                        for (total, value) in sum.iter_mut().zip(&src[si..si + 4]) {
+                            *total += u32::from(*value);
+                        }
+                    }
+                }
+                let count = (rows.len() * columns.len()) as u32;
+                let pixel = sum.map(|total| (total / count) as u8);
+                let di = (dst_row + x as usize) * 4;
+                blend(&mut self.rgba[di..di + 4], &pixel);
+            }
+        }
+    }
+
     pub(crate) fn blit_rgba_clipped(
         &mut self,
         src: &[u8],
@@ -382,6 +425,19 @@ mod tests {
         };
         frame.draw(&pixels, (0, 0).into(), 1, Transform::_90, None);
         assert_eq!(frame.rgba, pixels.rgba);
+    }
+
+    #[test]
+    fn an_image_drawn_smaller_averages_the_pixels_it_covers() {
+        // Black and white columns alternate: at half size every pixel covers one of each.
+        let stripes: Vec<u8> = (0..4 * 2).flat_map(|i| if i % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+        let mut frame = Frame::new(2, 1);
+        frame.blit_rgba_smooth(&stripes, 4, 2, Rect { x: 0, y: 0, width: 2, height: 1 }, Rect::full((2, 1)));
+        assert_eq!(frame.rgba, [127, 127, 127, 255, 127, 127, 127, 255]);
+        // At its own size it is copied as it is.
+        let mut same = Frame::new(4, 2);
+        same.blit_rgba_smooth(&stripes, 4, 2, Rect::full((4, 2)), Rect::full((4, 2)));
+        assert_eq!(same.rgba, stripes);
     }
 
     #[test]
