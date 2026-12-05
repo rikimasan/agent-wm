@@ -16,7 +16,43 @@ use crate::{
     palette::PaletteAction,
 };
 
-use super::{PendingSpawn, State};
+use smithay::wayland::shell::xdg::ToplevelSurface;
+
+use super::{PendingSpawn, State, Window};
+
+/// xdg_wm_base version that introduced the tiled states.
+const TILED_STATES_SINCE: u32 = 2;
+const TILED_EDGES: [xdg_toplevel::State; 4] = [
+    xdg_toplevel::State::TiledLeft,
+    xdg_toplevel::State::TiledRight,
+    xdg_toplevel::State::TiledTop,
+    xdg_toplevel::State::TiledBottom,
+];
+
+/// Queues the size of a window's place in a row (sent with the next configure).
+fn fix_size(surface: &ToplevelSurface, rect: Rect, alone: bool) {
+    let knows_tiled = surface.version() >= TILED_STATES_SINCE;
+    surface.with_pending_state(|state| {
+        let size = (rect.width, rect.height).into();
+        state.size = Some(size);
+        state.bounds = Some(size);
+        // The compositor chose this size, so the window is tiled on every side. Without that an
+        // app may treat the size as a suggestion: GTK returns to the size it prefers when it
+        // leaves the maximized state, and draws wider than its column.
+        for edge in TILED_EDGES {
+            state.states.set(edge);
+        }
+        // Apps on a protocol version older than the tiled states (GTK 3) are never sent them;
+        // "maximized" is the one state that tells those the size is fixed.
+        if alone || !knows_tiled {
+            state.states.set(xdg_toplevel::State::Maximized);
+        } else {
+            state.states.unset(xdg_toplevel::State::Maximized);
+            state.states.unset(xdg_toplevel::State::Fullscreen);
+            state.fullscreen_output = None;
+        }
+    });
+}
 
 impl State {
     pub(super) fn has_workspace_chrome(&self) -> bool {
@@ -187,16 +223,12 @@ impl State {
         }
     }
 
-    pub(super) fn relayout(&mut self) {
-        /// xdg_wm_base version that introduced the tiled states.
-        const TILED_STATES_SINCE: u32 = 2;
-        const TILED_EDGES: [xdg_toplevel::State; 4] = [
-            xdg_toplevel::State::TiledLeft,
-            xdg_toplevel::State::TiledRight,
-            xdg_toplevel::State::TiledTop,
-            xdg_toplevel::State::TiledBottom,
-        ];
-        let drawer = self.drawer_rect();
+    /// Where every window goes: its rectangle and whether it has its row to itself, plus each
+    /// row's horizontal scroll. `joining` is a window about to appear, placed as if it already
+    /// had, so it can be told its size before it draws its first frame.
+    fn plan_layout(&self, joining: Option<u64>) -> (std::collections::HashMap<u64, (Rect, bool)>, Vec<(u32, i32)>) {
+        let present = |w: &Window| self.mapped(&w.surface) || joining == Some(w.id);
+        let mut scrolls = Vec::new();
         let gap = if self.has_workspace_chrome() { 8 } else { 4 };
         let mut rect_by_id: std::collections::HashMap<u64, (Rect, bool)> =
             std::collections::HashMap::new();
@@ -211,7 +243,7 @@ impl State {
                         !w.meta.docked
                             && w.surface.parent().is_none()
                             && w.workspace == band.workspace_id
-                            && self.mapped(&w.surface)
+                            && present(w)
                     })
                     .map(|w| {
                         let (min_width, _) = self.min_size(w.surface.wl_surface());
@@ -251,7 +283,7 @@ impl State {
                         }
                     }
                 }
-                self.row_scroll_x.insert(band.workspace_id, scroll_x);
+                scrolls.push((band.workspace_id, scroll_x));
                 let is_single_full = row_wins.len() == 1 && bands.len() == 1;
                 for ((id, _), rect) in row_wins.into_iter().zip(rects.into_iter()) {
                     rect_by_id.insert(id, (rect, is_single_full));
@@ -273,7 +305,7 @@ impl State {
                 let dialogs: Vec<(u64, Option<u64>, (i32, i32))> = self
                     .windows
                     .iter()
-                    .filter(|w| !w.meta.docked && w.surface.parent().is_some() && self.mapped(&w.surface))
+                    .filter(|w| !w.meta.docked && w.surface.parent().is_some() && present(w))
                     .map(|w| {
                         let natural = self.natural_size(w.surface.wl_surface()).unwrap_or((640, 420));
                         (w.id, self.dialog_parent(w.id), natural)
@@ -296,7 +328,7 @@ impl State {
             let active_ids: Vec<u64> = self
                 .windows
                 .iter()
-                .filter(|w| !w.meta.docked && w.workspace == self.active_workspace && self.mapped(&w.surface))
+                .filter(|w| !w.meta.docked && w.workspace == self.active_workspace && present(w))
                 .map(|w| w.id)
                 .collect();
             let effective_mode = if self.fullscreen_window.is_some() || self.layout == LayoutMode::Stack {
@@ -310,7 +342,13 @@ impl State {
                 rect_by_id.insert(id, (rect, maximized));
             }
         }
+        (rect_by_id, scrolls)
+    }
 
+    pub(super) fn relayout(&mut self) {
+        let drawer = self.drawer_rect();
+        let (rect_by_id, scrolls) = self.plan_layout(None);
+        self.row_scroll_x.extend(scrolls);
         let naturals: std::collections::HashMap<u64, (i32, i32)> = self
             .windows
             .iter()
@@ -346,30 +384,18 @@ impl State {
                 window.surface.send_pending_configure();
                 continue;
             }
-            let knows_tiled = window.surface.version() >= TILED_STATES_SINCE;
-            window.surface.with_pending_state(|state| {
-                let size = (rect.width, rect.height).into();
-                state.size = Some(size);
-                state.bounds = Some(size);
-                // The compositor chose this size, so the window is tiled on every side. Without
-                // that an app may treat the size as a suggestion: GTK returns to the size it
-                // prefers when it leaves the maximized state, and draws wider than its column.
-                for edge in TILED_EDGES {
-                    state.states.set(edge);
-                }
-                // Apps on a protocol version older than the tiled states (GTK 3) are never sent
-                // them; "maximized" is the one state that tells those the size is fixed.
-                if is_max || !knows_tiled {
-                    state.states.set(xdg_toplevel::State::Maximized);
-                } else {
-                    state.states.unset(xdg_toplevel::State::Maximized);
-                    state.states.unset(xdg_toplevel::State::Fullscreen);
-                    state.fullscreen_output = None;
-                }
-            });
+            fix_size(&window.surface, rect, is_max);
             window.surface.send_pending_configure();
         }
         self.frame_changed();
+    }
+
+    /// Gives a window that is about to appear the size its place in the layout will have, so its
+    /// first frame is already the right size.
+    pub(super) fn size_before_first_frame(&self, window_id: u64, surface: &ToplevelSurface) {
+        if let Some(&(rect, alone)) = self.plan_layout(Some(window_id)).0.get(&window_id) {
+            fix_size(surface, rect, alone);
+        }
     }
 
     pub(super) fn spawn_terminal_in(&mut self, workspace: u32, extra_cmd: Option<&str>) -> crate::Result<u32> {

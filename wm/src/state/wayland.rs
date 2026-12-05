@@ -45,7 +45,7 @@ use smithay::{
 };
 
 use crate::{
-    layout::{LayoutMode, Rect, SizeMismatch, WindowMeta},
+    layout::{Rect, SizeMismatch, WindowMeta},
     render::Pixels,
     rows, rpc,
 };
@@ -180,6 +180,8 @@ impl CompositorHandler for State {
                         state.bounds = None;
                         state.states.unset(xdg_toplevel::State::Maximized);
                     });
+                } else {
+                    self.size_before_first_frame(window_id, &top);
                 }
                 top.send_configure();
             }
@@ -326,15 +328,11 @@ impl XdgShellHandler for State {
             (WindowMeta::default(), self.active_workspace)
         };
 
+        // Its size is decided when it asks for its first configure (see `commit`): only then is
+        // it known whether it is a dialog, which picks its own size.
         let rect = Rect::full(self.size);
-        let size = (rect.width, rect.height).into();
         surface.with_pending_state(|pending| {
-            pending.size = Some(size);
-            pending.bounds = Some(size);
             pending.states.set(xdg_toplevel::State::Activated);
-            if self.layout == LayoutMode::Stack || (self.layout == LayoutMode::Tile && !self.is_tiled()) {
-                pending.states.set(xdg_toplevel::State::Maximized);
-            }
         });
         let id = self.next_window_id;
         self.next_window_id += 1;
