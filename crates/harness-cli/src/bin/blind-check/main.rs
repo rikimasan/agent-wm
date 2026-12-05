@@ -541,6 +541,16 @@ fn run_wm_act_client(args: &[String]) -> ! {
     }
 }
 
+/// Puts new contents at `path` by writing beside it and renaming. The actor reads these files
+/// from its container the moment a reply names them; a file overwritten in place can be read
+/// there with its new bytes but its previous length, which cuts a screenshot short.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
 /// Hands one action to the relay and waits for its reply (which may itself say `ok: false`).
 /// An error means the relay could not be reached or did not answer.
 fn relay_request(relay: &Path, raw_op: &str, action: Value) -> Result<Value, String> {
@@ -991,7 +1001,7 @@ fn spawn_surface_action_relay(
                             12_000,
                         )?;
                         let size = png_dimensions(&png).unwrap_or((0, 0));
-                        fs::write(iso_dir.join("zoom.png"), &png).map_err(|e| e.to_string())?;
+                        replace_file(&iso_dir.join("zoom.png"), &png).map_err(|e| e.to_string())?;
                         let _ = fs::write(frames_dir.join(format!("{seq:03}-zoom.png")), &png);
                         return Ok(json!({ "ok": true, "zoom": "./zoom.png", "zoomSize": format!("{}x{}", size.0, size.1) }));
                     }
@@ -1103,7 +1113,7 @@ fn spawn_surface_action_relay(
                     let bytes_len = png.len();
                     let frame_name = format!("{seq:03}.png");
                     let _ = fs::write(frames_dir.join(&frame_name), &png);
-                    fs::write(&cap, png).map_err(|e| e.to_string())?;
+                    replace_file(&cap, &png).map_err(|e| e.to_string())?;
                     push_sub(
                         "wm:capture",
                         "frame.png",

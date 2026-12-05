@@ -184,12 +184,23 @@ fn call(iso_dir: &Path, zoom: bool, params: &Value) -> Result<Value, String> {
     let file = reply.as_object_mut().and_then(|o| o.remove(shown));
     let file = file.as_ref().and_then(Value::as_str).ok_or("the surface driver sent no image")?;
     let png = fs::read(iso_dir.join(file)).map_err(|e| format!("could not read {file}: {e}"))?;
+    // An agent CLI that is handed a damaged image can lose every later one too, so a damaged
+    // image is reported as a failed look rather than passed on.
+    if !is_whole_png(&png) {
+        return Err(format!("the image of the {shown} arrived damaged; look again"));
+    }
     Ok(json!({
         "content": [
             { "type": "text", "text": reply.to_string() },
             { "type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(png) },
         ],
     }))
+}
+
+/// A PNG is whole when it starts with the PNG signature and ends with its closing IEND chunk.
+fn is_whole_png(bytes: &[u8]) -> bool {
+    const END: &[u8] = &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.ends_with(END)
 }
 
 fn answer(iso_dir: &Path, zoom: bool, method: &str, params: &Value) -> Result<Value, (i64, String)> {
@@ -266,6 +277,17 @@ mod tests {
         assert_eq!(command_line(tool("click"), &json!({ "x": 1 })).unwrap_err(), "y is required");
         assert_eq!(command_line(tool("click"), &json!({ "x": "1", "y": 2 })).unwrap_err(), "x must be a number");
         assert_eq!(command_line(tool("key"), &json!({})).unwrap_err(), "key is required");
+    }
+
+    #[test]
+    fn a_png_cut_short_is_not_whole() {
+        // The smallest PNG: a 1x1 transparent pixel.
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+            .unwrap();
+        assert!(is_whole_png(&png));
+        assert!(!is_whole_png(&png[..png.len() - 21]));
+        assert!(!is_whole_png(b"not an image"));
     }
 
     #[test]
