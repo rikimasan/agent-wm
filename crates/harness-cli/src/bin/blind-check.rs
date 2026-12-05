@@ -604,6 +604,27 @@ fn sanitize_actor_request(req: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// Every point an action names must lie on the screenshot the actor was given. A point outside
+/// it means the actor is working in some other coordinate space, and saying so beats clicking
+/// wherever the compositor would clamp it to.
+fn points_on_screen(req: &Value, screen: (u32, u32)) -> Result<(), String> {
+    if screen.0 == 0 || screen.1 == 0 {
+        return Ok(());
+    }
+    for (kx, ky) in [("x", "y"), ("x1", "y1"), ("x2", "y2")] {
+        let (Some(x), Some(y)) = (req.get(kx).and_then(Value::as_f64), req.get(ky).and_then(Value::as_f64)) else {
+            continue;
+        };
+        if x < 0.0 || y < 0.0 || x >= f64::from(screen.0) || y >= f64::from(screen.1) {
+            return Err(format!(
+                "({x}, {y}) is outside ./screen.png, which is {}x{} pixels; x/y are pixels in that image",
+                screen.0, screen.1
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The actor's `wm-act` command. It runs inside the actor's container, where the workspace is
 /// mounted at `/workspace` and the image ships the same `blind-check` binary.
 fn write_wm_act_wrapper(bin_dir: &Path, zoom: bool) -> Result<(), String> {
@@ -895,6 +916,7 @@ fn spawn_surface_action_relay(
                     if op == "zoom" && !allow_zoom {
                         return Err("action \"zoom\" is not available".into());
                     }
+                    points_on_screen(&req, screen_size)?;
                     if op == "zoom" {
                         // A closer look, like leaning in: the region at full resolution. Looking
                         // changes nothing, so no settle and no new screen.png.
@@ -2366,6 +2388,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_point_outside_the_screenshot_is_refused_with_its_size() {
+        let screen = (960, 600);
+        assert!(points_on_screen(&json!({ "op": "click", "x": 959, "y": 599 }), screen).is_ok());
+        assert!(points_on_screen(&json!({ "op": "key", "key": "Return" }), screen).is_ok());
+        let err = points_on_screen(&json!({ "op": "click", "x": 546, "y": 955 }), screen).unwrap_err();
+        assert!(err.contains("960x600"), "{err}");
+        assert!(points_on_screen(&json!({ "op": "drag", "x1": 1, "y1": 1, "x2": 1000, "y2": 1 }), screen).is_err());
+    }
 
     #[test]
     fn relay_rejects_anything_but_human_input() {
