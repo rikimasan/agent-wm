@@ -196,11 +196,12 @@ impl CompositorHandler for State {
                     }
                 }
             }
-            // A window in a row that now says it cannot be as narrow as its column gets the width
-            // it needs (apps often state their minimum only after their first frame).
+            // A window in a row that changes the least size it can be drawn at may need more room,
+            // or free some (apps often state their minimum only after their first frame).
             if mapped && previously_mapped && top.parent().is_none() {
-                let width = self.windows.iter().find(|w| w.id == window_id).map(|w| w.rect.width);
-                if width.is_some_and(|width| self.min_size(surface).0 > width) {
+                let min = self.min_size(surface);
+                let known = self.windows.iter_mut().find(|w| w.id == window_id).map(|w| std::mem::replace(&mut w.min_size, min));
+                if known.is_some_and(|known| known != min) {
                     self.relayout();
                 }
             }
@@ -346,6 +347,7 @@ impl XdgShellHandler for State {
             workspace,
             width_fraction: 0.0,
             size_mismatch: None,
+            min_size: (0, 0),
         });
     }
 

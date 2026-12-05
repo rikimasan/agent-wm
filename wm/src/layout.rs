@@ -212,9 +212,43 @@ pub(crate) fn compute_toolbar(
 
 /// Computes vertical stacked row bands for the active zoom level (`1` = focused single row,
 /// `2` = two live interactive rows stacked vertically, `N` = all rows simultaneously).
+/// Shortest a row band is ever drawn.
+const MIN_ROW_HEIGHT: i32 = 80;
+/// What a row's header takes from its band when several rows are shown.
+const ROW_HEADER_SPACE: i32 = ROW_HEADER_HEIGHT + 4;
+
+/// Splits `available` height between rows. Rows share it equally, except that a row whose
+/// windows cannot be drawn in an equal share gets what it needs and the others share the rest.
+/// When the rows' needs do not fit on the screen together, they all get an equal share: nothing
+/// here scrolls vertically, so a row taller than its place would only be cut off elsewhere.
+fn row_heights(available: i32, needs: &[i32]) -> Vec<i32> {
+    let equal = vec![(available / needs.len() as i32).max(MIN_ROW_HEIGHT); needs.len()];
+    let mut heights = equal.clone();
+    let mut sharing: Vec<usize> = (0..needs.len()).collect();
+    let mut left = available;
+    loop {
+        let share = left / sharing.len() as i32;
+        let neediest = sharing.iter().copied().filter(|&i| needs[i] > share).max_by_key(|&i| needs[i]);
+        let Some(row) = neediest else {
+            for &i in &sharing {
+                heights[i] = share;
+            }
+            return heights;
+        };
+        heights[row] = needs[row];
+        left -= needs[row];
+        sharing.retain(|&i| i != row);
+        if sharing.is_empty() || left < MIN_ROW_HEIGHT * sharing.len() as i32 {
+            return equal;
+        }
+    }
+}
+
+/// `min_heights` gives, for each workspace, the least height its windows can be drawn in.
 pub(crate) fn compute_zoomed_rows(
     area: Rect,
     workspaces: &[WorkspaceSummary],
+    min_heights: &[i32],
     active_workspace: u32,
     visible_rows: u32,
     gap: i32,
@@ -234,15 +268,19 @@ pub(crate) fn compute_zoomed_rows(
     let slice = &workspaces[start_idx..start_idx + n];
 
     let total_gap = gap * (n.saturating_sub(1) as i32);
-    let band_h = ((area.height - total_gap) / (n as i32)).max(80);
+    let header_space = if n > 1 { ROW_HEADER_SPACE } else { 0 };
+    let needs: Vec<i32> = (start_idx..start_idx + n)
+        .map(|i| min_heights.get(i).map_or(0, |min| min + header_space))
+        .collect();
+    let band_heights = row_heights(area.height - total_gap, &needs);
     let mut bands = Vec::with_capacity(n);
     let mut y = area.y;
 
     for (i, ws) in slice.iter().enumerate() {
         let h = if i + 1 == n {
-            (area.y + area.height - y).max(80)
+            (area.y + area.height - y).max(MIN_ROW_HEIGHT)
         } else {
-            band_h
+            band_heights[i]
         };
         let outer = Rect {
             x: area.x,
@@ -269,7 +307,7 @@ pub(crate) fn compute_zoomed_rows(
                 width: 68,
                 height: ROW_HEADER_HEIGHT - 6,
             };
-            let body_y = hdr.y + hdr.height + 4;
+            let body_y = hdr.y + ROW_HEADER_SPACE;
             let body = Rect {
                 x: outer.x,
                 y: body_y,
@@ -545,6 +583,36 @@ mod tests {
         let found = SizeMismatch::of((706, 300), (706, 300), (728, 374)).unwrap();
         assert!(found.hides_content());
         assert_eq!(found.describe(), "given 706x300 but needs at least 728x374");
+    }
+
+    #[test]
+    fn rows_share_the_height_equally_when_each_fits() {
+        assert_eq!(row_heights(840, &[0, 0, 0]), [280, 280, 280]);
+        assert_eq!(row_heights(840, &[200, 280, 0]), [280, 280, 280]);
+    }
+
+    #[test]
+    fn a_row_that_needs_more_than_its_share_takes_it_from_the_others() {
+        assert_eq!(row_heights(840, &[0, 400, 0]), [220, 400, 220]);
+        // Giving one row its need can leave another short of its own; it is then given too.
+        assert_eq!(row_heights(840, &[0, 400, 250]), [190, 400, 250]);
+    }
+
+    #[test]
+    fn rows_whose_needs_do_not_fit_together_share_equally() {
+        assert_eq!(row_heights(840, &[400, 400, 0]), [280, 280, 280]);
+        // A single row is never taller than the screen.
+        assert_eq!(row_heights(840, &[1200]), [840]);
+    }
+
+    #[test]
+    fn a_row_band_is_tall_enough_for_its_windows() {
+        let rows: Vec<WorkspaceSummary> = (1..=3)
+            .map(|id| WorkspaceSummary { id, name: String::new(), window_count: 1, active: id == 1, has_agent: false })
+            .collect();
+        let bands = compute_zoomed_rows(rect(10, 40, 1420, 860), &rows, &[0, 374, 0], 1, 3, 10);
+        assert_eq!(bands.iter().map(|b| b.content.height).collect::<Vec<_>>(), [188, 374, 188]);
+        assert_eq!(bands[2].outer.y + bands[2].outer.height, 900);
     }
 
     fn columns(min_widths: &[i32]) -> Vec<Column> {

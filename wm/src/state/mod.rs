@@ -87,6 +87,8 @@ pub(super) struct Window {
     pub(super) width_fraction: f32,
     /// The mismatch last recorded for this window, so each is recorded once and not per frame.
     pub(super) size_mismatch: Option<SizeMismatch>,
+    /// The minimum size the layout last saw this window declare.
+    pub(super) min_size: (i32, i32),
 }
 
 pub(super) struct PendingSpawn {

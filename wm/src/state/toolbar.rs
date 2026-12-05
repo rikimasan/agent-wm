@@ -173,7 +173,21 @@ impl State {
         let workspaces = self.workspaces_summary();
         let total = workspaces.len().max(1) as u32;
         let vis = self.visible_rows.clamp(1, total);
-        compute_zoomed_rows(self.work_area(), &workspaces, self.active_workspace, vis, 10)
+        // The least height each row's windows say they can be drawn in.
+        let min_heights: Vec<i32> = workspaces
+            .iter()
+            .map(|ws| {
+                self.windows
+                    .iter()
+                    .filter(|w| {
+                        !w.meta.docked && w.workspace == ws.id && w.surface.parent().is_none() && self.mapped(&w.surface)
+                    })
+                    .map(|w| self.min_size(w.surface.wl_surface()).1)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        compute_zoomed_rows(self.work_area(), &workspaces, &min_heights, self.active_workspace, vis, 10)
     }
 
     pub(super) fn toolbar(&self) -> Vec<ToolbarItem> {
