@@ -446,7 +446,7 @@ impl Drop for FileServer {
     }
 }
 
-const WM_ACT_USAGE: &str = "wm-act look | click <x> <y> | double-click <x> <y> | right-click <x> <y> | move <x> <y> | drag <x1> <y1> <x2> <y2> | type \"<text>\" [--enter] | key <combo> | scroll <x> <y> <dy> [dx] | wait [ms] | zoom <x> <y> <w> <h>   (zoom saves that part of the screen at full resolution as ./zoom.png; clicks/drags take --mods ctrl|shift|alt|super, e.g. --mods ctrl; type enters text literally, use key Return for a new line; x/y are pixels in ./screen.png, whose size every reply gives as screenSize)";
+const WM_ACT_USAGE: &str = "wm-act look | click <x> <y> | double-click <x> <y> | right-click <x> <y> | move <x> <y> | drag <x1> <y1> <x2> <y2> | type \"<text>\" [--enter] | key <combo> | scroll <x> <y> <dy> [dx] | wait [ms] | zoom <x> <y> <w> <h>   (zoom saves that part of the screen at full resolution as ./zoom.png; clicks/drags take --mods ctrl|shift|alt|super, e.g. --mods ctrl; type enters text literally, use key Return for a new line; x/y are pixels in ./screen.png, whose size every reply gives as screenSize; each action returns once the screen has stopped changing, or with settled:false if it still was)";
 
 /// The wm-act usage line; without `zoom` when a trial hides it (`--no-zoom`, for comparisons).
 fn wm_act_usage(zoom: bool) -> String {
@@ -550,6 +550,30 @@ fn run_wm_act_client(args: &[String]) -> ! {
             eprintln!("{e}");
             process::exit(1);
         }
+    }
+}
+
+/// What the screen did between an action and the screenshot in its reply. The relay waits for
+/// the screen to stop changing before it replies, up to a time limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScreenOutcome {
+    /// The action changed what is on screen.
+    changed: bool,
+    /// The screen had stopped changing; false when it was still changing at the time limit.
+    settled: bool,
+}
+
+impl ScreenOutcome {
+    /// From agent-wm's `wait_settle` reply, which calls a screen that never changed unsettled
+    /// because it was asked to wait for a change; a screen that never changed is not moving.
+    fn of(wait: &Value) -> Self {
+        let changed = wait["changed"].as_bool().unwrap_or(false);
+        ScreenOutcome { changed, settled: !changed || wait["settled"].as_bool().unwrap_or(false) }
+    }
+
+    /// Two waits in a row (typing, then Return): changed if either was, settled as of the last.
+    fn then(self, later: Self) -> Self {
+        ScreenOutcome { changed: self.changed || later.changed, settled: later.settled }
     }
 }
 
@@ -1031,6 +1055,8 @@ fn spawn_surface_action_relay(
                         let reply = json!({ "ok": true, "zoom": "./zoom.png", "zoomSize": format!("{}x{}", size.0, size.1) });
                         return Ok(with_png(reply, &png));
                     }
+                    // What the screen did after the action, for the reply; unknown for look and wait.
+                    let mut outcome: Option<ScreenOutcome> = None;
                     if op == "wait" {
                         let ms = req.get("ms").and_then(|v| v.as_u64()).unwrap_or(180);
                         thread::sleep(Duration::from_millis(ms));
@@ -1095,6 +1121,7 @@ fn spawn_surface_action_relay(
                                 .unwrap_or_else(|e| e.clone())
                         };
                         push_sub("wm:wait_settle", "wait_settle", settle_detail(&settle_res), w_start, w_ms, settle_res.is_ok());
+                        outcome = settle_res.as_ref().ok().map(ScreenOutcome::of);
 
                         // `type --enter`: Return only once the typed text has settled. Sent at once, some
                         // fields ignore it (GTK's Save As name field drops a Return < ~100 ms after typing).
@@ -1128,6 +1155,10 @@ fn spawn_surface_action_relay(
                             enter_res?;
                             let (res, start, ms) = settle(after_seq, false);
                             push_sub("wm:wait_settle", "wait_settle", settle_detail(&res), start, ms, res.is_ok());
+                            outcome = match (outcome, res.as_ref().ok().map(ScreenOutcome::of)) {
+                                (Some(typed), Some(entered)) => Some(typed.then(entered)),
+                                _ => None,
+                            };
                         }
                     }
                     let c_start = now_ms();
@@ -1148,12 +1179,16 @@ fn spawn_surface_action_relay(
                         true,
                     );
                     let st = ep.get_json("/state.json", 8000).unwrap_or(json!({}));
-                    let reply = json!({
+                    let mut reply = json!({
                         "ok": true,
                         "screen": "./screen.png",
                         "screenSize": format!("{}x{}", screen_size.0, screen_size.1),
                         "frameSeq": st.get("frameSeq").cloned().unwrap_or(json!(0)),
                     });
+                    if let Some(outcome) = outcome {
+                        reply["changed"] = json!(outcome.changed);
+                        reply["settled"] = json!(outcome.settled);
+                    }
                     Ok(with_png(reply, &png))
                 })();
 
@@ -2534,6 +2569,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_says_whether_the_screen_changed_and_came_to_rest() {
+        let of = |changed: bool, settled: bool| ScreenOutcome::of(&json!({ "changed": changed, "settled": settled }));
+        assert_eq!(of(true, true), ScreenOutcome { changed: true, settled: true });
+        // Still changing at the time limit (a video, a page loading).
+        assert_eq!(of(true, false), ScreenOutcome { changed: true, settled: false });
+        // Nothing happened: agent-wm reports settled=false, but the screen is at rest.
+        assert_eq!(of(false, false), ScreenOutcome { changed: false, settled: true });
+        // type --enter: the text appeared, then Return left the screen still changing.
+        assert_eq!(of(true, true).then(of(true, false)), ScreenOutcome { changed: true, settled: false });
+        assert_eq!(of(true, true).then(of(false, false)), ScreenOutcome { changed: true, settled: true });
+    }
 
     #[test]
     fn a_point_outside_the_screenshot_is_refused_with_its_size() {

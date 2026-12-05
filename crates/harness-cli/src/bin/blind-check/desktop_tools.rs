@@ -127,7 +127,7 @@ fn describe(tool: &Tool) -> Value {
             required.push(name);
         }
     }
-    let shows = if tool.action == "zoom" { "" } else { " Returns the screen as it is afterwards." };
+    let shows = if tool.action == "zoom" { "" } else { " Returns the screen once it has stopped changing (settled:false if it still was)." };
     json!({
         "name": tool.name,
         "description": format!("{}{shows}", tool.about),
