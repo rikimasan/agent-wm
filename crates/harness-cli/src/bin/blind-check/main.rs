@@ -4,8 +4,11 @@
 //!   blind-check surface  --url <url> | --file <html|md> | --cmd "<cmd>" | --wm <url> --task "<goal>"
 //!   blind-check user     --dir <repo-path> [--task <text>...]
 //!
-//! Internal helper invoked by isolated surface actors:
+//! Internal helpers invoked by isolated surface actors (see `ActVia`):
 //!   blind-check wm-act <iso-dir> <action> [args...]
+//!   blind-check wm-mcp <iso-dir> [--no-zoom]
+
+mod desktop_tools;
 
 use std::{
     env, fs,
@@ -15,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -164,6 +167,8 @@ Options:
   --timeout <sec>       Max wall-clock seconds (default: 180)
   --viewport <WxH>      Viewport for surface mode (default: 1280x800)
   --terminal            Run the surface command inside the foot terminal
+  --act-via <how>       How the actor reaches the desktop: mcp (tools whose results show the screen;
+                        default for claude and codex) or shell (the wm-act command; default for agy)
   --no-zoom             Hide wm-act zoom from the actor (to compare runs with and without it)
   --view-port <port>    Serve a live surface viewer on the requested port
   --verify-cmd <cmd>    Deterministic post-trial verification command (sets exit code 1 on failure)
@@ -509,11 +514,11 @@ fn run_wm_act_client(args: &[String]) -> ! {
         process::exit(2);
     }
     let relay = PathBuf::from(&args[0]).join(RELAY_DIR);
-    let op = &args[1];
+    let op = args[1].as_str();
     let rest = &args[2..];
     let zoom = env::var_os(NO_ZOOM_ENV).is_none();
     let usage = wm_act_usage(zoom);
-    if !ACTOR_OPS.contains(&op.as_str()) || (op == "zoom" && !zoom) {
+    if !ACTOR_OPS.contains(&op) || (op == "zoom" && !zoom) {
         eprintln!("Unknown action: {op}\n{usage}");
         process::exit(2);
     }
@@ -524,20 +529,36 @@ fn run_wm_act_client(args: &[String]) -> ! {
             process::exit(2);
         }
     };
+    match relay_request(&relay, op, action) {
+        Ok(reply) => {
+            println!("{reply}");
+            process::exit(if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) { 0 } else { 1 });
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(1);
+        }
+    }
+}
+
+/// Hands one action to the relay and waits for its reply (which may itself say `ok: false`).
+/// An error means the relay could not be reached or did not answer.
+fn relay_request(relay: &Path, raw_op: &str, action: Value) -> Result<Value, String> {
+    // The MCP server makes many requests from one process, so the process id alone is not unique.
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
     // Sortable id: the relay handles requests in the order they were made.
-    let id = format!("{:020}-{}", now_ms(), std::process::id());
+    let id = format!("{:020}-{}-{}", now_ms(), std::process::id(), REQUESTS.fetch_add(1, Ordering::Relaxed));
     let mut req = action;
     if let Some(obj) = req.as_object_mut() {
         obj.insert("id".into(), json!(id));
-        obj.insert("rawOp".into(), json!(op));
+        obj.insert("rawOp".into(), json!(raw_op));
     }
-    let _ = fs::create_dir_all(&relay);
+    let _ = fs::create_dir_all(relay);
     let req_file = relay.join(format!("req-{id}.json"));
     let res_file = relay.join(format!("res-{id}.json"));
     let tmp = relay.join(format!(".req-{id}.tmp"));
     if fs::write(&tmp, req.to_string()).and_then(|_| fs::rename(&tmp, &req_file)).is_err() {
-        eprintln!("Could not reach the surface driver ({})", relay.display());
-        process::exit(1);
+        return Err(format!("Could not reach the surface driver ({})", relay.display()));
     }
     let wait_ms = req.get("ms").and_then(|v| v.as_u64()).unwrap_or(0).min(MAX_WAIT_MS);
     let deadline = Instant::now() + Duration::from_millis(60_000 + wait_ms);
@@ -545,17 +566,52 @@ fn run_wm_act_client(args: &[String]) -> ! {
         if let Ok(raw) = fs::read_to_string(&res_file) {
             if let Ok(reply) = serde_json::from_str::<Value>(&raw) {
                 let _ = fs::remove_file(&res_file);
-                println!("{reply}");
-                process::exit(if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) { 0 } else { 1 });
+                return Ok(reply);
             }
         }
         if Instant::now() >= deadline {
             let _ = fs::remove_file(&req_file);
-            eprintln!("Timed out waiting for surface driver");
-            process::exit(1);
+            return Err("Timed out waiting for surface driver".into());
         }
         thread::sleep(Duration::from_millis(30));
     }
+}
+
+/// How the actor reaches the desktop. Both send the same actions through the same relay.
+#[derive(Clone, Copy, PartialEq)]
+enum ActVia {
+    /// The `wm-act` shell command: its reply names ./screen.png and the actor opens it itself.
+    Shell,
+    /// MCP tools whose results show the screen (`desktop_tools`).
+    Mcp,
+}
+
+impl ActVia {
+    /// MCP wherever the agent CLI shows a tool result's image to its model. agy saves such
+    /// images to a file and passes on only the path, which is what the shell command does anyway.
+    fn default_for(runtime: &str) -> Self {
+        if matches!(runtime, "claude" | "codex") {
+            ActVia::Mcp
+        } else {
+            ActVia::Shell
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ActVia::Shell => "shell",
+            ActVia::Mcp => "mcp",
+        }
+    }
+}
+
+/// Command and arguments that start the desktop tools inside the actor's container.
+fn desktop_tools_command(zoom: bool) -> (String, Vec<String>) {
+    let mut args = vec!["wm-mcp".to_string(), ACTOR_WORKSPACE.to_string()];
+    if !zoom {
+        args.push("--no-zoom".into());
+    }
+    ("/usr/local/bin/blind-check".into(), args)
 }
 
 /// Rebuilds an actor request from only the fields its action may carry. The actor can write
@@ -1465,6 +1521,8 @@ fn build_headless_cmd(
     runtime: &str,
     model: &str,
     effort: &str,
+    // The desktop tools to register with the agent CLI (`ActVia::Mcp`), as command and arguments.
+    desktop_tools: Option<&(String, Vec<String>)>,
     prompt: &str,
     initial_image: Option<&Path>,
 ) -> (String, Vec<String>) {
@@ -1481,6 +1539,11 @@ fn build_headless_cmd(
                 "model_reasoning_summary=\"detailed\"".into(),
                 "--dangerously-bypass-approvals-and-sandbox".into(),
             ];
+            if let Some((command, tool_args)) = desktop_tools {
+                let server = format!("mcp_servers.{}", desktop_tools::SERVER_NAME);
+                args.extend(["-c".into(), format!("{server}.command={}", json!(command))]);
+                args.extend(["-c".into(), format!("{server}.args={}", json!(tool_args))]);
+            }
             if !model.is_empty() {
                 args.push("-m".into());
                 args.push(model.into());
@@ -1509,6 +1572,10 @@ fn build_headless_cmd(
                 "--effort".into(),
                 effort.into(),
             ];
+            if let Some((command, tool_args)) = desktop_tools {
+                let servers = json!({ "mcpServers": { desktop_tools::SERVER_NAME: { "command": command, "args": tool_args } } });
+                args.extend(["--mcp-config".into(), servers.to_string()]);
+            }
             if !model.is_empty() {
                 args.push("--model".into());
                 args.push(model.into());
@@ -1685,6 +1752,20 @@ fn main() {
     if raw_args.first().map(String::as_str) == Some("wm-act") {
         run_wm_act_client(&raw_args[1..]);
     }
+    if raw_args.first().map(String::as_str) == Some("wm-mcp") {
+        let Some(iso_dir) = raw_args.get(1) else {
+            eprintln!("Usage: blind-check wm-mcp <iso-dir> [--no-zoom]");
+            process::exit(2);
+        };
+        let zoom = !raw_args[2..].iter().any(|a| a == "--no-zoom");
+        process::exit(match desktop_tools::serve(Path::new(iso_dir), zoom) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("blind-check wm-mcp: {e}");
+                1
+            }
+        });
+    }
     // Ctrl-C / SIGTERM mark the trial interrupted so its containers are removed before exiting;
     // a second Ctrl-C exits immediately.
     let interrupted = Arc::new(AtomicBool::new(false));
@@ -1733,6 +1814,7 @@ fn main() {
     let mut requested_model = String::new();
     let mut effort = DEFAULT_EFFORT.to_string();
     let mut effort_given = false;
+    let mut requested_act_via = String::new();
     let mut timeout_sec: u64 = 180;
     let mut viewport = "1280x800".to_string();
     let mut verify_cmd = String::new();
@@ -1803,6 +1885,7 @@ fn main() {
             }
             "--runtime" => requested_rt = next_val(&mut i, a),
             "--model" => requested_model = next_val(&mut i, a),
+            "--act-via" => requested_act_via = next_val(&mut i, a),
             "--effort" => {
                 effort = next_val(&mut i, a);
                 effort_given = true;
@@ -1852,6 +1935,19 @@ fn main() {
             .map(|level| level.to_string())
             .unwrap_or_default();
     }
+    let act_via = match requested_act_via.as_str() {
+        "" => ActVia::default_for(&runtime),
+        "shell" => ActVia::Shell,
+        "mcp" if ActVia::default_for(&runtime) == ActVia::Mcp => ActVia::Mcp,
+        "mcp" => {
+            eprintln!("blind-check error: {runtime} does not show a tool result's image to its model; use --act-via shell");
+            process::exit(2);
+        }
+        other => {
+            eprintln!("Unknown --act-via \"{other}\". Available: shell, mcp");
+            process::exit(2);
+        }
+    };
     // Fail before any container starts: unsupported actor runtimes, or one with no credential.
     if !ACTOR_RUNTIMES.contains(&runtime.as_str()) {
         eprintln!(
@@ -1924,10 +2020,12 @@ fn main() {
             "Act as a real, zero-context external user trying out the software in `./app` for the first time.\n1. Interact ONLY through the public surface.\n2. Run 3–6 focused commands covering normal usage, boundary inputs, and invalid arguments.\n3. Record only failures you ACTUALLY REPRODUCED with exact `reproCommand` and `observed` output.\n4. Work ONLY inside `./app` and this workspace.\n\n--- BEGIN SURFACE_BRIEF.md ---\n{brief}\n--- END SURFACE_BRIEF.md ---"
         )
     } else {
-        if let Err(e) = write_wm_act_wrapper(&bin_dir, allow_zoom) {
-            let _ = fs::remove_dir_all(&iso_dir);
-            eprintln!("blind-check error: {e}");
-            process::exit(1);
+        if act_via == ActVia::Shell {
+            if let Err(e) = write_wm_act_wrapper(&bin_dir, allow_zoom) {
+                let _ = fs::remove_dir_all(&iso_dir);
+                eprintln!("blind-check error: {e}");
+                process::exit(1);
+            }
         }
         if !dry_run {
             match SurfaceDriver::start(
@@ -1954,9 +2052,18 @@ fn main() {
                 }
             }
         }
+        let how = match act_via {
+            ActVia::Shell => format!(
+                "Use only wm-act to interact.\n{}\nRead ./screen.png again after actions to verify visual changes.",
+                wm_act_usage(allow_zoom)
+            ),
+            ActVia::Mcp => format!(
+                "Use only the {} tools to interact; each one returns the screen as it is after the action.",
+                desktop_tools::SERVER_NAME
+            ),
+        };
         format!(
-            "Screen 0 is attached (also saved at ./screen.png). Use only wm-act to interact.\n{}\nRead ./screen.png again after actions to verify visual changes. Think aloud as in a usability test: before each action, say in one short sentence what you are looking for or expect to happen. Never inspect the DOM, source, git history, developer tools, or backend.",
-            wm_act_usage(allow_zoom)
+            "Screen 0 is attached (also saved at ./screen.png). {how} Think aloud as in a usability test: before each action, say in one short sentence what you are looking for or expect to happen. Never inspect the DOM, source, git history, developer tools, or backend."
         )
     };
 
@@ -1983,6 +2090,7 @@ fn main() {
             "runtime": runtime,
             "model": model,
             "effort": effort,
+            "actVia": act_via.name(),
             "selectionReason": selection_reason,
             "tasksCount": tasks.len(),
             "isolatedWorkspace": iso_dir,
@@ -1999,8 +2107,9 @@ fn main() {
     // The first screen, as the actor sees it inside its container.
     let initial_image = (mode == "surface" && iso_dir.join("screen.png").is_file())
         .then(|| PathBuf::from(format!("{ACTOR_WORKSPACE}/screen.png")));
+    let desktop_tools = (mode == "surface" && act_via == ActVia::Mcp).then(|| desktop_tools_command(allow_zoom));
     let (cmd_bin, cmd_args) =
-        build_headless_cmd(&runtime, &model, &effort, &prompt, initial_image.as_deref());
+        build_headless_cmd(&runtime, &model, &effort, desktop_tools.as_ref(), &prompt, initial_image.as_deref());
     let actor_home = match prepare_actor_home(&runtime) {
         Ok(h) => h,
         Err(e) => {
@@ -2294,6 +2403,7 @@ fn main() {
             "runtime": runtime,
             "model": model,
             "effort": effort,
+            "actVia": act_via.name(),
             "selectionReason": selection_reason,
             "elapsedMs": elapsed_ms,
             "exitCode": exit_code,
