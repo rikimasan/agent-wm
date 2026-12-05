@@ -142,33 +142,10 @@ impl State {
         self.frame_changed();
     }
 
-    pub(super) fn zoom_rows_out(&mut self) {
-        let mut total = self.workspaces_summary().len().max(1) as u32;
-        if total <= 1 {
-            // Create Row 2 automatically so zooming out from a single row immediately reveals 2 live rows.
-            self.workspace_names.entry(2).or_insert_with(|| "Row 2".into());
-            total = 2;
-        }
-        self.visible_rows = (self.visible_rows + 1).min(total);
-        self.fullscreen_window = None;
-        self.relayout();
-    }
-
-    pub(super) fn zoom_rows_in(&mut self) {
-        self.visible_rows = self.visible_rows.saturating_sub(1).max(1);
-        self.relayout();
-    }
-
-    pub(super) fn toggle_rows_zoom(&mut self) {
-        if self.visible_rows > 1 {
-            self.visible_rows = 1;
-        } else {
-            let mut total = self.workspaces_summary().len().max(1) as u32;
-            if total <= 1 {
-                self.workspace_names.entry(2).or_insert_with(|| "Row 2".into());
-                total = 2;
-            }
-            self.visible_rows = total;
+    /// Shows every row at a smaller size (the overview), or goes back to the active row alone.
+    pub(super) fn set_overview(&mut self, on: bool) {
+        self.overview = on;
+        if on {
             self.fullscreen_window = None;
         }
         self.relayout();
@@ -189,10 +166,7 @@ impl State {
     }
 
     pub(super) fn visible_row_bands(&self) -> Vec<RowBand> {
-        let workspaces = self.workspaces_summary();
-        let total = workspaces.len().max(1) as u32;
-        let vis = self.visible_rows.clamp(1, total);
-        compute_zoomed_rows(self.work_area(), &workspaces, self.active_workspace, vis, 10)
+        compute_zoomed_rows(self.work_area(), &self.workspaces_summary(), self.active_workspace, self.overview, 10)
     }
 
     pub(super) fn toolbar(&self) -> Vec<ToolbarItem> {
@@ -203,7 +177,7 @@ impl State {
         let err_count = self.span_log.error_count();
         compute_toolbar(
             self.size,
-            self.visible_rows,
+            self.overview,
             self.palette.open,
             self.drawer.active_name(),
             &workspaces,
@@ -283,7 +257,8 @@ impl State {
                 }
                 let columns: Vec<Column> = row_wins.iter().map(|(_, column)| *column).collect();
                 let mut scroll_x = self.row_scroll_x.get(&band.workspace_id).copied().unwrap_or(0);
-                let (mut rects, max_scroll) = compute_row_strip(space, &columns, scroll_x, gap);
+                let view = band.view_width();
+                let (mut rects, max_scroll) = compute_row_strip(space, view, &columns, scroll_x, gap);
                 scroll_x = scroll_x.clamp(0, max_scroll);
                 // Keep focused window framed cleanly inside its row strip (for a focused dialog,
                 // its parent window).
@@ -291,7 +266,7 @@ impl State {
                     if let Some(pos) = row_wins.iter().position(|(id, _)| *id == fid) {
                         let r = rects[pos];
                         let left_bound = space.x;
-                        let right_bound = space.x + space.width;
+                        let right_bound = space.x + view;
                         let mut delta = 0i32;
                         if r.x < left_bound {
                             delta = r.x - left_bound;
@@ -300,13 +275,15 @@ impl State {
                         }
                         if delta != 0 {
                             scroll_x = (scroll_x + delta).clamp(0, max_scroll);
-                            let (shifted, _) = compute_row_strip(space, &columns, scroll_x, gap);
+                            let (shifted, _) = compute_row_strip(space, view, &columns, scroll_x, gap);
                             rects = shifted;
                         }
                     }
                 }
                 scrolls.push((band.workspace_id, scroll_x));
-                let is_single_full = row_wins.len() == 1 && bands.len() == 1;
+                // Not whether other rows are on screen too: the overview changes nothing a window
+                // is told.
+                let is_single_full = row_wins.len() == 1;
                 for ((id, _), rect) in row_wins.into_iter().zip(rects.into_iter()) {
                     rect_by_id.insert(id, Placement { rect, alone: is_single_full, shown: band.on_screen(rect) });
                     band_of.insert(id, band);
@@ -540,8 +517,8 @@ impl State {
                 Ok(json!({ "action": "new-workspace", "workspace": ws }))
             }
             PaletteAction::ToggleOverview => {
-                self.toggle_rows_zoom();
-                Ok(json!({ "action": "toggle-rows-zoom", "visibleRows": self.visible_rows }))
+                self.set_overview(!self.overview);
+                Ok(json!({ "action": "toggle-overview", "overview": self.overview }))
             }
             PaletteAction::ToggleTimeline => {
                 self.toggle_native_drawer(DrawerTab::Flamechart);
@@ -589,11 +566,11 @@ impl State {
             }
             if let Ok(ws_id) = ws_str.parse::<u32>() {
                 self.palette.close();
-                if self.active_workspace == ws_id && self.visible_rows > 1 {
-                    self.visible_rows = 1;
+                if self.active_workspace == ws_id && self.overview {
+                    self.overview = false;
                 }
                 self.switch_workspace(ws_id);
-                return Ok(json!({ "toolbarAction": id, "workspace": ws_id, "visibleRows": self.visible_rows }));
+                return Ok(json!({ "toolbarAction": id, "workspace": ws_id, "overview": self.overview }));
             }
         }
         match id {
@@ -606,20 +583,9 @@ impl State {
                 self.frame_changed();
                 Ok(json!({ "toolbarAction": id, "palette": self.palette.open }))
             }
-            "zoom-out" => {
-                self.palette.close();
-                self.zoom_rows_out();
-                Ok(json!({ "toolbarAction": id, "visibleRows": self.visible_rows }))
-            }
-            "zoom-in" => {
-                self.palette.close();
-                self.zoom_rows_in();
-                Ok(json!({ "toolbarAction": id, "visibleRows": self.visible_rows }))
-            }
-            "zoom-toggle" | "overview" => {
-                self.palette.close();
-                self.toggle_rows_zoom();
-                Ok(json!({ "toolbarAction": id, "visibleRows": self.visible_rows }))
+            "overview" => {
+                self.set_overview(!self.overview);
+                Ok(json!({ "toolbarAction": id, "overview": self.overview }))
             }
             "drawer-timeline" | "drawer-telemetry" => {
                 self.palette.close();
@@ -846,17 +812,12 @@ impl State {
             "return" | "enter" => self.execute_palette_action(PaletteAction::SpawnTerminal).map(Some),
             "tab" => self.execute_palette_action(PaletteAction::ToggleOverview).map(Some),
             "-" | "minus" => {
-                self.zoom_rows_out();
-                Ok(Some(json!({ "shortcut": "zoom-out", "visibleRows": self.visible_rows })))
+                self.set_overview(true);
+                Ok(Some(json!({ "shortcut": "overview", "overview": true })))
             }
-            "=" | "equal" | "+" | "plus" => {
-                self.zoom_rows_in();
-                Ok(Some(json!({ "shortcut": "zoom-in", "visibleRows": self.visible_rows })))
-            }
-            "0" => {
-                self.visible_rows = 1;
-                self.relayout();
-                Ok(Some(json!({ "shortcut": "zoom-reset", "visibleRows": 1 })))
+            "=" | "equal" | "+" | "plus" | "0" => {
+                self.set_overview(false);
+                Ok(Some(json!({ "shortcut": "overview", "overview": false })))
             }
             "p" => self.execute_palette_action(PaletteAction::ToggleTimeline).map(Some),
             "f" => self.execute_palette_action(PaletteAction::ToggleFullscreen).map(Some),

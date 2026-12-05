@@ -440,61 +440,39 @@ impl State {
                         return Ok(json!({ "x": x, "y": y, "drawer": self.drawer.tab.map(|t| t.as_str()) }));
                     }
                 }
-                // 4. Multi-row headers & empty-row quick-action targets (unified Zoomable Rows)
+                // 4. Rows: a click in the overview, and an empty row's buttons
                 if window_id.is_none() && self.has_workspace_chrome() {
                     let bands = self.visible_row_bands();
-                    let multi_row = bands.len() > 1;
                     for band in &bands {
-                        if let Some(hdr) = band.header {
-                            if hdr.contains(x, y) {
-                                if band.focus_btn.is_some_and(|r| r.contains(x, y)) {
-                                    self.visible_rows = 1;
-                                    self.switch_workspace(band.workspace_id);
-                                    return Ok(json!({ "focusedRow": band.workspace_id, "visibleRows": 1 }));
-                                }
-                                if band.term_btn.is_some_and(|r| r.contains(x, y)) {
-                                    self.active_workspace = band.workspace_id;
-                                    let pid = self.spawn_terminal_in(band.workspace_id, None)?;
-                                    self.frame_changed();
-                                    return Ok(json!({ "action": "spawn-terminal", "pid": pid, "workspace": band.workspace_id }));
-                                }
-                                self.active_workspace = band.workspace_id;
-                                self.relayout();
-                                return Ok(json!({ "activeRow": band.workspace_id }));
-                            }
+                        if !band.content.contains(x, y) {
+                            continue;
                         }
-                        // Several rows shown together are an overview: clicking one shows it alone
-                        // at full size, on the window that was clicked.
-                        if multi_row && band.content.contains(x, y) && band.window_count > 0 {
+                        // The overview is for finding a window and going to it: clicking a row
+                        // shows it alone at full size, on the window that was clicked.
+                        if self.overview {
                             let clicked = self
                                 .windows
                                 .iter()
                                 .rev()
                                 .find(|w| w.workspace == band.workspace_id && self.mapped(&w.surface) && w.shown.contains(x, y))
                                 .map(|w| w.id);
-                            self.visible_rows = 1;
+                            self.overview = false;
                             self.switch_workspace(band.workspace_id);
                             if let Some(id) = clicked {
                                 self.focus_mapped(id);
                                 self.relayout();
                             }
-                            return Ok(json!({ "focusedRow": band.workspace_id, "visibleRows": 1, "window": clicked }));
+                            return Ok(json!({ "focusedRow": band.workspace_id, "overview": false, "window": clicked }));
                         }
-                        if band.content.contains(x, y) && band.window_count == 0 {
-                            if !multi_row {
-                                let btns = crate::rows::empty_state_buttons(band.content);
-                                if btns.launcher.contains(x, y) {
-                                    self.palette.open(self.focused.is_some());
-                                    self.frame_changed();
-                                    return Ok(json!({ "palette": true }));
-                                }
-                                if btns.terminal.contains(x, y) {
-                                    return self.execute_palette_action(crate::palette::PaletteAction::SpawnTerminal);
-                                }
-                            } else {
-                                self.active_workspace = band.workspace_id;
-                                self.relayout();
-                                return Ok(json!({ "activeRow": band.workspace_id }));
+                        if band.window_count == 0 {
+                            let btns = crate::rows::empty_state_buttons(band.content);
+                            if btns.launcher.contains(x, y) {
+                                self.palette.open(self.focused.is_some());
+                                self.frame_changed();
+                                return Ok(json!({ "palette": true }));
+                            }
+                            if btns.terminal.contains(x, y) {
+                                return self.execute_palette_action(crate::palette::PaletteAction::SpawnTerminal);
                             }
                         }
                     }
@@ -563,6 +541,16 @@ impl State {
                     self.drawer.handle_scroll(dy);
                     self.frame_changed();
                     return Ok(json!({ "drawerScroll": dy }));
+                }
+                // In the overview the wheel moves between rows; nothing under it takes scrolling.
+                if window_id.is_none() && self.overview && dy.abs() > dx.abs() && dy.abs() >= 1.0 {
+                    let rows: Vec<u32> = self.workspaces_summary().into_iter().map(|w| w.id).collect();
+                    let at = rows.iter().position(|id| *id == self.active_workspace).unwrap_or(0);
+                    let next = if dy > 0.0 { (at + 1).min(rows.len().saturating_sub(1)) } else { at.saturating_sub(1) };
+                    if let Some(row) = rows.get(next).copied() {
+                        self.switch_workspace(row);
+                    }
+                    return Ok(json!({ "activeRow": self.active_workspace }));
                 }
                 if window_id.is_none() && self.has_workspace_chrome() && dx.abs() > dy.abs() && dx.abs() >= 1.0 {
                     if let Some(band) = self

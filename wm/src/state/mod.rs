@@ -242,7 +242,8 @@ pub(crate) struct State {
     pub(super) dashboard_url: Option<String>,
     pub(super) active_workspace: u32,
     pub(super) workspace_names: BTreeMap<u32, String>,
-    pub(super) visible_rows: u32,
+    /// Whether every row is shown at a smaller size, not the active row alone.
+    pub(super) overview: bool,
     pub(super) row_scroll_x: BTreeMap<u32, i32>,
     /// Most-recently-focused window ids (last = most recent); closing a window or dialog
     /// returns focus to where the person was, not to whatever was created last.
@@ -370,7 +371,7 @@ impl State {
             dashboard_url: None,
             active_workspace: 1,
             workspace_names: BTreeMap::new(),
-            visible_rows: 1,
+            overview: false,
             row_scroll_x: BTreeMap::new(),
             focus_history: Vec::new(),
             fullscreen_window: None,

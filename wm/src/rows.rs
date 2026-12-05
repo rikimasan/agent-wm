@@ -17,8 +17,6 @@ const PILL_ACTIVE_BG: [u8; 4] = [0x23, 0x33, 0x4d, 0xff];
 const PILL_BORDER: [u8; 4] = [0x32, 0x40, 0x58, 0xff];
 const CARD_BG: [u8; 4] = [0x14, 0x1a, 0x26, 0xff];
 const CARD_BORDER: [u8; 4] = [0x2e, 0x3b, 0x50, 0xff];
-const ROW_HDR_BG: [u8; 4] = [0x14, 0x1b, 0x27, 0xff];
-const ROW_HDR_ACTIVE_BG: [u8; 4] = [0x1a, 0x26, 0x3b, 0xff];
 const FOCUS_HUMAN: [u8; 4] = [0x60, 0xa5, 0xfa, 0xff];
 const FOCUS_AGENT: [u8; 4] = [0xc0, 0x84, 0xfc, 0xff];
 const AMBER: [u8; 4] = [0xf5, 0x9e, 0x0b, 0xff];
@@ -156,75 +154,20 @@ pub(crate) fn paint_rows_view(
     frame.fill_rect(Rect::full(viewport), BG_WORK);
 
     let mut focused_title: Option<&str> = None;
-    let multi_row = bands.len() > 1;
+    // In the overview a row is drawn smaller than it is.
+    let overview = bands.iter().any(|band| band.scale < 1.0);
 
     for band in bands {
-        // Optional row header when zoomed out (2+ rows visible)
-        if let Some(hdr) = band.header {
-            let hdr_bg = if band.active { ROW_HDR_ACTIVE_BG } else { ROW_HDR_BG };
-            let hdr_border = if band.active {
-                if band.has_agent { FOCUS_AGENT } else { FOCUS_HUMAN }
-            } else {
-                CARD_BORDER
-            };
-            draw_rounded_card(&mut frame, hdr, 6, hdr_bg, hdr_border);
-
-            let row_lbl = if band.name.is_empty()
-                || band.name == format!("Workspace {}", band.workspace_id)
-                || band.name == format!("Row {}", band.workspace_id)
-            {
-                format!("Row {}", band.workspace_id)
-            } else {
-                format!("Row {} · {}", band.workspace_id, band.name)
-            };
-            let count_lbl = match band.window_count {
-                0 => "empty".to_string(),
-                1 => "1 window".to_string(),
-                n => format!("{n} windows"),
-            };
-            let meta = if band.has_agent {
-                format!("{row_lbl}   ·   {count_lbl}   ·   Agent")
-            } else {
-                format!("{row_lbl}   ·   {count_lbl}")
-            };
-            let max_lbl_w = (hdr.width - 170).max(80);
-            text.draw_bold(
-                &mut frame,
-                hdr.x + 10,
-                hdr.y + 6,
-                &meta,
-                12.0,
-                max_lbl_w,
-                if band.active { TEXT_PRI } else { TEXT_SEC },
-            );
-
-            if let Some(tb) = band.term_btn {
-                draw_rounded_card(&mut frame, tb, 5, PILL_BG, PILL_BORDER);
-                let l = "+ Term";
-                let lw = text.measure(l, 11.0, false);
-                text.draw(&mut frame, tb.x + (tb.width - lw) / 2, tb.y + 4, l, 11.0, false, tb.width - 6, TEXT_SEC);
-            }
-            if let Some(fb) = band.focus_btn {
-                draw_rounded_card(&mut frame, fb, 5, PILL_ACTIVE_BG, FOCUS_HUMAN);
-                let l = "Focus";
-                let lw = text.measure(l, 11.0, false);
-                text.draw(&mut frame, fb.x + (fb.width - lw) / 2, fb.y + 4, l, 11.0, false, fb.width - 6, TEXT_PRI);
-            }
-        }
-
         let row_wins: Vec<&WindowInfo> = windows
             .iter()
             .filter(|w| !w.docked && !w.floating && w.workspace == band.workspace_id)
             .collect();
 
         if row_wins.is_empty() && has_chrome {
-            if multi_row {
+            if overview {
                 let border = if band.active { FOCUS_HUMAN } else { CARD_BORDER };
                 draw_rounded_card(&mut frame, band.content, 8, CARD_BG, border);
-                let hint = format!(
-                    "Row {} is empty — click + Term above or press Super+Enter",
-                    band.workspace_id
-                );
+                let hint = format!("Row {} is empty", band.workspace_id);
                 let hw = text.measure(&hint, 12.5, false);
                 let cx = band.content.x + (band.content.width - hw) / 2;
                 let cy = band.content.y + (band.content.height / 2) - 8;
@@ -237,7 +180,7 @@ pub(crate) fn paint_rows_view(
                 } else {
                     band.name.clone()
                 };
-                let sub = "Super+Space Menu   ·   Super+Enter Terminal   ·   Super+- Zoom Rows";
+                let sub = "Super+Space Menu   ·   Super+Enter Terminal   ·   Super+- Overview";
                 let cx = band.content.x + band.content.width / 2;
                 let cy = band.content.y + band.content.height / 2 - 44;
 

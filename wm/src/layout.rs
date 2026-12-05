@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub(crate) const TOP_BAR_HEIGHT: i32 = 32;
-pub(crate) const ROW_HEADER_HEIGHT: i32 = 26;
 pub(crate) const DRAWER_WIDTH: i32 = 520;
 
 pub(crate) const WIDTH_PRESETS: [f32; 4] = [0.333, 0.5, 0.667, 1.0];
@@ -22,23 +21,23 @@ pub(crate) struct RowBand {
     pub name: String,
     pub window_count: usize,
     pub active: bool,
-    pub has_agent: bool,
     pub outer: Rect,
-    /// `Some(rect)` when `visible_rows > 1` (compact 26px header bar above the row's windows).
-    pub header: Option<Rect>,
-    /// Quick-action buttons inside `header` when zoomed out.
-    pub focus_btn: Option<Rect>,
-    pub term_btn: Option<Rect>,
     /// Content area where this row's horizontal strip of windows sits.
     pub content: Rect,
     /// The area the row has when shown alone. Its windows are always laid out in this, so they
-    /// never change size when more rows are shown: the row is only drawn smaller, as an overview.
+    /// never change size in the overview: the row is only drawn smaller.
     pub full: Rect,
     /// How large the row is drawn: 1 when shown alone, less in the overview.
     pub scale: f32,
 }
 
 impl RowBand {
+    /// How much of the row's strip is in view, in the strip's own (full-size) units: the
+    /// screen's width when the row is shown alone, as much more as the row is drawn smaller.
+    pub(crate) fn view_width(&self) -> i32 {
+        (self.content.width as f32 / self.scale).round() as i32
+    }
+
     /// Where a rectangle of the row's full-size layout appears on screen.
     pub(crate) fn on_screen(&self, rect: Rect) -> Rect {
         let scaled = |v: i32| (v as f32 * self.scale).round() as i32;
@@ -77,7 +76,7 @@ fn current_clock_hhmm() -> String {
 
 pub(crate) fn compute_toolbar(
     viewport: (u32, u32),
-    visible_rows: u32,
+    overview: bool,
     palette_open: bool,
     active_drawer: Option<&str>,
     workspaces: &[WorkspaceSummary],
@@ -140,52 +139,18 @@ pub(crate) fn compute_toolbar(
     });
     lx += 56 + 12;
 
-    // 4. Unified Row Zoom controls (`Out` | `1 Row` / `2 Rows` / `All` | `In`)
+    // 4. Overview toggle: every row at a smaller size, to find a window and go to it.
     items.push(ToolbarItem {
-        id: "zoom-out".into(),
-        label: "Out".into(),
+        id: "overview".into(),
+        label: "Overview".into(),
         x: lx,
         y,
-        width: 38,
+        width: 74,
         height: h,
-        active: false,
-        accent: "slate".into(),
-    });
-    lx += 38 + 3;
-
-    let total_rows = workspaces.len().max(1) as u32;
-    let shown = visible_rows.clamp(1, total_rows);
-    let zoom_lbl = if shown == 1 {
-        "1 Row".into()
-    } else if shown >= total_rows {
-        format!("All ({shown})")
-    } else {
-        format!("{shown} Rows")
-    };
-    let zoom_w = (zoom_lbl.len() as i32 * 7 + 16).clamp(58, 86);
-    items.push(ToolbarItem {
-        id: "zoom-toggle".into(),
-        label: zoom_lbl,
-        x: lx,
-        y,
-        width: zoom_w,
-        height: h,
-        active: shown > 1,
+        active: overview,
         accent: "blue".into(),
     });
-    lx += zoom_w + 3;
-
-    items.push(ToolbarItem {
-        id: "zoom-in".into(),
-        label: "In".into(),
-        x: lx,
-        y,
-        width: 30,
-        height: h,
-        active: false,
-        accent: "slate".into(),
-    });
-    lx += 30 + 8;
+    lx += 74 + 8;
 
     // Right side: Clock + Quiet System Timeline pill
     let mut rx = vw - 10;
@@ -228,98 +193,45 @@ pub(crate) fn compute_toolbar(
     items
 }
 
-/// Computes vertical stacked row bands for the active zoom level (`1` = focused single row,
-/// `2` = two live interactive rows stacked vertically, `N` = all rows simultaneously).
-/// Shortest a row band is ever drawn.
-const MIN_ROW_HEIGHT: i32 = 80;
-/// What a row's header takes from its band when several rows are shown.
-const ROW_HEADER_SPACE: i32 = ROW_HEADER_HEIGHT + 4;
+/// Rows the overview shows at once; the rest are reached by scrolling. Two keeps each row at
+/// about half size, where windows can still be told apart.
+const OVERVIEW_ROWS: usize = 2;
 
+/// The rows on screen and where each is drawn: the active row alone at full size, or in the
+/// overview that row and its neighbours, each the same layout drawn smaller.
 pub(crate) fn compute_zoomed_rows(
     area: Rect,
     workspaces: &[WorkspaceSummary],
     active_workspace: u32,
-    visible_rows: u32,
+    overview: bool,
     gap: i32,
 ) -> Vec<RowBand> {
     if workspaces.is_empty() || area.width <= 0 || area.height <= 0 {
         return Vec::new();
     }
-    let count = workspaces.len();
-    let n = (visible_rows as usize).clamp(1, count);
-    let active_idx = workspaces
-        .iter()
-        .position(|w| w.id == active_workspace)
-        .unwrap_or(0);
-    let start_idx = active_idx
-        .saturating_sub(n / 2)
-        .min(count.saturating_sub(n));
-    let slice = &workspaces[start_idx..start_idx + n];
-
-    let total_gap = gap * (n.saturating_sub(1) as i32);
-    let band_h = ((area.height - total_gap) / (n as i32)).max(MIN_ROW_HEIGHT);
-    let mut bands = Vec::with_capacity(n);
-    let mut y = area.y;
-
-    for (i, ws) in slice.iter().enumerate() {
-        let h = if i + 1 == n {
-            (area.y + area.height - y).max(MIN_ROW_HEIGHT)
-        } else {
-            band_h
-        };
-        let outer = Rect {
-            x: area.x,
-            y,
-            width: area.width,
-            height: h,
-        };
-        let (header, focus_btn, term_btn, content) = if n > 1 {
-            let hdr = Rect {
-                x: outer.x,
-                y: outer.y,
-                width: outer.width,
-                height: ROW_HEADER_HEIGHT,
-            };
-            let focus = Rect {
-                x: hdr.x + hdr.width - 66,
-                y: hdr.y + 3,
-                width: 60,
-                height: ROW_HEADER_HEIGHT - 6,
-            };
-            let term = Rect {
-                x: focus.x - 74,
-                y: hdr.y + 3,
-                width: 68,
-                height: ROW_HEADER_HEIGHT - 6,
-            };
-            let body_y = hdr.y + ROW_HEADER_SPACE;
-            let body = Rect {
-                x: outer.x,
-                y: body_y,
-                width: outer.width,
-                height: (outer.y + outer.height - body_y).max(48),
-            };
-            (Some(hdr), Some(focus), Some(term), body)
-        } else {
-            (None, None, None, outer)
-        };
-        bands.push(RowBand {
-            full: area,
-            scale: content.height as f32 / area.height as f32,
-            workspace_id: ws.id,
-            name: ws.name.clone(),
-            window_count: ws.window_count,
-            active: ws.active,
-            has_agent: ws.has_agent,
-            outer,
-            header,
-            focus_btn,
-            term_btn,
-            content,
-        });
-        y += h + gap;
+    let active_idx = workspaces.iter().position(|w| w.id == active_workspace).unwrap_or(0);
+    let band = |ws: &WorkspaceSummary, content: Rect| RowBand {
+        workspace_id: ws.id,
+        name: ws.name.clone(),
+        window_count: ws.window_count,
+        active: ws.active,
+        outer: content,
+        content,
+        full: area,
+        scale: content.height as f32 / area.height as f32,
+    };
+    if !overview {
+        return vec![band(&workspaces[active_idx], area)];
     }
-    bands
+    // Every row is drawn at the same size whether or not the screen is full of rows.
+    let height = (area.height - gap * (OVERVIEW_ROWS as i32 - 1)) / OVERVIEW_ROWS as i32;
+    let shown = OVERVIEW_ROWS.min(workspaces.len());
+    let first = active_idx.min(workspaces.len() - shown);
+    workspaces[first..first + shown]
+        .iter()
+        .enumerate()
+        .map(|(i, ws)| band(ws, Rect { y: area.y + i as i32 * (height + gap), height, ..area }))
+        .collect()
 }
 
 /// A window that did something other than fill the space it was given: it drew at another size,
@@ -378,8 +290,12 @@ pub(crate) struct Column {
 
 /// Computes horizontal Niri/PaperWM strip rects for windows within a single row band.
 /// Returns `(window_rects, max_scroll_x)`.
+///
+/// Column widths come from `content`, the row at full size. `view_width` is how much of the
+/// strip is in view (more than `content.width` in the overview) and decides how far it scrolls.
 pub(crate) fn compute_row_strip(
     content: Rect,
+    view_width: i32,
     columns: &[Column],
     scroll_x: i32,
     gap: i32,
@@ -415,7 +331,7 @@ pub(crate) fn compute_row_strip(
         *width = (*width).max(column.min_width);
     }
     let total_w: i32 = widths.iter().sum::<i32>() + gap * (n.saturating_sub(1) as i32);
-    let max_scroll = (total_w - content.width).max(0);
+    let max_scroll = (total_w - view_width).max(0);
     let clamped_scroll = scroll_x.clamp(0, max_scroll);
     let mut x = content.x - clamped_scroll;
     let mut rects = Vec::with_capacity(n);
@@ -581,25 +497,48 @@ mod tests {
     #[test]
     fn a_row_shown_alone_is_drawn_at_full_size() {
         let area = rect(10, 40, 1420, 860);
-        let bands = compute_zoomed_rows(area, &three_rows(), 1, 1, 10);
+        let bands = compute_zoomed_rows(area, &three_rows(), 2, false, 10);
         assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].workspace_id, 2);
         assert_eq!((bands[0].content, bands[0].full, bands[0].scale), (area, area, 1.0));
-        assert_eq!(bands[0].on_screen(rect(724, 40, 706, 860)), rect(724, 40, 706, 860));
+        assert_eq!(bands[0].view_width(), 1420);
     }
 
     #[test]
-    fn rows_shown_together_are_the_same_layout_drawn_smaller() {
+    fn the_overview_draws_rows_at_about_half_size() {
         let area = rect(10, 40, 1420, 860);
-        let bands = compute_zoomed_rows(area, &three_rows(), 1, 3, 10);
-        // Three bands of 280 share the 840 left after two gaps; 30 of each is its header.
+        let bands = compute_zoomed_rows(area, &three_rows(), 1, true, 10);
+        // Two rows of 425 share the 850 left after the gap between them; the third is scrolled to.
+        assert_eq!(bands.iter().map(|b| (b.workspace_id, b.content)).collect::<Vec<_>>(), [
+            (1, rect(10, 40, 1420, 425)),
+            (2, rect(10, 475, 1420, 425)),
+        ]);
         let second = &bands[1];
-        assert_eq!(second.content, rect(10, 360, 1420, 250));
-        assert_eq!(second.full, area);
-        assert!((second.scale - 250.0 / 860.0).abs() < 1e-6);
-        // The row's full-size area appears filling the band's height, from its left edge...
-        assert_eq!(second.on_screen(area), rect(10, 360, 413, 250));
-        // ...and a window in the right half of the row appears beside it, as much smaller.
-        assert_eq!(second.on_screen(rect(724, 40, 706, 860)), rect(218, 360, 205, 250));
+        assert!((second.scale - 425.0 / 860.0).abs() < 1e-6);
+        // About twice as much of the row's strip is in view as when it is shown alone.
+        assert_eq!(second.view_width(), 2873);
+        // A window in the right half of the full-size row appears in the band, as much smaller.
+        assert_eq!(second.on_screen(rect(724, 40, 706, 860)), rect(363, 475, 349, 425));
+    }
+
+    #[test]
+    fn the_overview_follows_the_active_row_and_keeps_rows_one_size() {
+        let area = rect(10, 40, 1420, 860);
+        let last = compute_zoomed_rows(area, &three_rows(), 3, true, 10);
+        assert_eq!(last.iter().map(|b| b.workspace_id).collect::<Vec<_>>(), [2, 3]);
+        // One row alone in the overview is still drawn at overview size.
+        let one = compute_zoomed_rows(area, &three_rows()[..1], 1, true, 10);
+        assert_eq!(one.iter().map(|b| b.content).collect::<Vec<_>>(), [rect(10, 40, 1420, 425)]);
+    }
+
+    #[test]
+    fn in_the_overview_a_strip_scrolls_only_past_what_is_in_view() {
+        // Three half-width windows: 2134 wide. Shown alone the row scrolls by 714...
+        let (_, alone) = compute_row_strip(rect(10, 40, 1420, 860), 1420, &columns(&[0, 0, 0]), 0, 8);
+        assert_eq!(alone, 714);
+        // ...but the overview's 2873 holds all of it.
+        let (_, overview) = compute_row_strip(rect(10, 40, 1420, 860), 2873, &columns(&[0, 0, 0]), 0, 8);
+        assert_eq!(overview, 0);
     }
 
     fn columns(min_widths: &[i32]) -> Vec<Column> {
@@ -608,7 +547,7 @@ mod tests {
 
     #[test]
     fn two_windows_share_a_row_in_halves() {
-        let (rects, max_scroll) = compute_row_strip(rect(10, 40, 1420, 800), &columns(&[0, 0]), 0, 8);
+        let (rects, max_scroll) = compute_row_strip(rect(10, 40, 1420, 800), 1420, &columns(&[0, 0]), 0, 8);
         assert_eq!(rects, [rect(10, 40, 706, 800), rect(724, 40, 706, 800)]);
         assert_eq!(max_scroll, 0);
     }
@@ -616,17 +555,17 @@ mod tests {
     #[test]
     fn a_column_is_never_narrower_than_its_window_can_be() {
         // A save dialog that cannot be drawn under 728 wide, beside a browser, on a 1420 row.
-        let (rects, max_scroll) = compute_row_strip(rect(10, 40, 1420, 800), &columns(&[0, 728]), 0, 8);
+        let (rects, max_scroll) = compute_row_strip(rect(10, 40, 1420, 800), 1420, &columns(&[0, 728]), 0, 8);
         assert_eq!(rects, [rect(10, 40, 706, 800), rect(724, 40, 728, 800)]);
         // The row is now wider than the screen by the difference, and scrolls to show it.
         assert_eq!(max_scroll, 22);
-        let (scrolled, _) = compute_row_strip(rect(10, 40, 1420, 800), &columns(&[0, 728]), 22, 8);
+        let (scrolled, _) = compute_row_strip(rect(10, 40, 1420, 800), 1420, &columns(&[0, 728]), 22, 8);
         assert_eq!(scrolled[1], rect(702, 40, 728, 800));
     }
 
     #[test]
     fn a_window_wider_than_the_row_gets_its_width() {
-        let (rects, max_scroll) = compute_row_strip(rect(0, 0, 600, 400), &columns(&[900]), 0, 8);
+        let (rects, max_scroll) = compute_row_strip(rect(0, 0, 600, 400), 600, &columns(&[900]), 0, 8);
         assert_eq!(rects, [rect(0, 0, 900, 400)]);
         assert_eq!(max_scroll, 300);
     }
