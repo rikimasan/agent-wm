@@ -111,6 +111,7 @@ def main():
             "actVia": d.get("actVia"),
             "trace": (d.get("trace") or {}).get("flamegraphPath"),
             "zooms": sum(1 for x in ((d.get("surface") or {}).get("actionLog") or []) if x.get("op") == "zoom"),
+            "sizeMismatches": (d.get("surface") or {}).get("sizeMismatches") or [],
             "rep": rep_i + 1,
         })
         print(json.dumps(rows[-1]), flush=True)
@@ -144,6 +145,8 @@ def print_summary(rows):
         sec = f"{statistics.median(secs):.0f} ({min(secs)}-{max(secs)})"
         tok = f"{statistics.median(toks):.0f}k ({min(toks)}-{max(toks)}k)"
         print(f"{wid:17} {passed:>5} {sec:>15} {tok:>22} {sum(x['zooms'] for x in ok):>6}")
+        for detail in sorted({m["detail"] for x in ok for m in x.get("sizeMismatches", []) if m["hidesContent"]}):
+            print(f"{'':17} window cut off: {detail}")
 
 
 def run_parallel(a, runtimes):

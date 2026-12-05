@@ -2508,6 +2508,13 @@ fn main() {
                     "viewUrl": d.view_url,
                     "actionsCount": action_log.len(),
                     "actionLog": action_log,
+                    // Windows the compositor saw drawn at a size other than the one they were
+                    // given: what a layout fault looks like from the app's side.
+                    "sizeMismatches": surface_spans
+                        .iter()
+                        .filter(|s| s.category == "wm:size-mismatch")
+                        .map(|s| json!({ "window": s.name, "detail": s.detail, "hidesContent": !s.ok }))
+                        .collect::<Vec<_>>(),
                 }),
             );
         }
