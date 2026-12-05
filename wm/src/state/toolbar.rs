@@ -214,7 +214,7 @@ impl State {
                             && self.mapped(&w.surface)
                     })
                     .map(|w| {
-                        let min_width = self.min_width(w.surface.wl_surface());
+                        let (min_width, _) = self.min_size(w.surface.wl_surface());
                         (w.id, Column { fraction: w.width_fraction, min_width })
                     })
                     .collect();

@@ -297,6 +297,49 @@ pub(crate) fn compute_zoomed_rows(
     bands
 }
 
+/// A window that did something other than fill the space it was given: it drew at another size,
+/// or says it cannot be drawn that small. Neither breaks a protocol rule, and both are how a
+/// layout fault shows up from the app's side (a dialog cut off at the screen edge, say).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SizeMismatch {
+    /// The size the window acknowledged.
+    pub given: (i32, i32),
+    /// The size it then drew at.
+    pub drawn: (i32, i32),
+    /// The smallest it says it can be drawn, 0 where it sets no limit.
+    pub min: (i32, i32),
+}
+
+impl SizeMismatch {
+    pub(crate) fn of(given: (i32, i32), drawn: (i32, i32), min: (i32, i32)) -> Option<Self> {
+        let found = Self { given, drawn, min };
+        (drawn != given || found.below_min()).then_some(found)
+    }
+
+    fn below_min(&self) -> bool {
+        self.min.0 > self.given.0 || self.min.1 > self.given.1
+    }
+
+    /// Whether part of the window cannot be seen: it is larger than its space, or its space is
+    /// smaller than it can draw in. A window smaller than its space only leaves a gap.
+    pub(crate) fn hides_content(&self) -> bool {
+        self.drawn.0 > self.given.0 || self.drawn.1 > self.given.1 || self.below_min()
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        let mut text = String::new();
+        if self.drawn != self.given {
+            text = format!("drew {}x{} in the {}x{} it was given", self.drawn.0, self.drawn.1, self.given.0, self.given.1);
+        }
+        if self.below_min() {
+            let sep = if text.is_empty() { "" } else { "; " };
+            let given = if text.is_empty() { format!("given {}x{} but ", self.given.0, self.given.1) } else { String::new() };
+            text.push_str(&format!("{sep}{given}needs at least {}x{}", self.min.0, self.min.1));
+        }
+        text
+    }
+}
+
 /// One window's place in a row strip.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Column {
@@ -474,6 +517,34 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[test]
+    fn a_window_that_fills_its_space_is_not_a_mismatch() {
+        assert_eq!(SizeMismatch::of((706, 848), (706, 848), (500, 143)), None);
+        assert_eq!(SizeMismatch::of((706, 848), (706, 848), (0, 0)), None);
+    }
+
+    #[test]
+    fn a_window_drawn_larger_than_its_space_hides_content() {
+        let found = SizeMismatch::of((728, 848), (1231, 949), (728, 374)).unwrap();
+        assert!(found.hides_content());
+        assert_eq!(found.describe(), "drew 1231x949 in the 728x848 it was given");
+        let found = SizeMismatch::of((706, 389), (706, 1237), (400, 1237)).unwrap();
+        assert_eq!(found.describe(), "drew 706x1237 in the 706x389 it was given; needs at least 400x1237");
+    }
+
+    #[test]
+    fn a_window_drawn_smaller_than_its_space_only_leaves_a_gap() {
+        let found = SizeMismatch::of((706, 848), (700, 840), (0, 0)).unwrap();
+        assert!(!found.hides_content());
+    }
+
+    #[test]
+    fn a_space_smaller_than_the_window_can_draw_in_hides_content() {
+        let found = SizeMismatch::of((706, 300), (706, 300), (728, 374)).unwrap();
+        assert!(found.hides_content());
+        assert_eq!(found.describe(), "given 706x300 but needs at least 728x374");
     }
 
     fn columns(min_widths: &[i32]) -> Vec<Column> {

@@ -47,7 +47,7 @@ use harness_core::spans::AppSpan;
 
 use crate::{
     drawer::{NativeDrawer, NATIVE_DRAWER_ID},
-    layout::{LayoutMode, Rect, WindowMeta},
+    layout::{LayoutMode, Rect, SizeMismatch, WindowMeta},
     palette::CommandPalette,
     proctrace::ProcTracer,
     render::Pixels,
@@ -85,6 +85,8 @@ pub(super) struct Window {
     /// Horizontal width fraction inside its row (`0.0` = auto: 100% if alone, 50% if 2+;
     /// or explicit user preset `0.333 / 0.5 / 0.667 / 1.0`).
     pub(super) width_fraction: f32,
+    /// The mismatch last recorded for this window, so each is recorded once and not per frame.
+    pub(super) size_mismatch: Option<SizeMismatch>,
 }
 
 pub(super) struct PendingSpawn {

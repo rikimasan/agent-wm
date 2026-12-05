@@ -45,7 +45,7 @@ use smithay::{
 };
 
 use crate::{
-    layout::{LayoutMode, Rect, WindowMeta},
+    layout::{LayoutMode, Rect, SizeMismatch, WindowMeta},
     render::Pixels,
     rows, rpc,
 };
@@ -198,7 +198,7 @@ impl CompositorHandler for State {
             // it needs (apps often state their minimum only after their first frame).
             if mapped && previously_mapped && top.parent().is_none() {
                 let width = self.windows.iter().find(|w| w.id == window_id).map(|w| w.rect.width);
-                if width.is_some_and(|width| self.min_width(surface) > width) {
+                if width.is_some_and(|width| self.min_size(surface).0 > width) {
                     self.relayout();
                 }
             }
@@ -206,6 +206,9 @@ impl CompositorHandler for State {
                 self.ever_mapped = true;
                 self.focus_mapped(window_id);
                 self.relayout();
+            }
+            if mapped {
+                self.note_size_mismatch(window_id, &top);
             }
         } else if let Some(popup) = popup {
             if let Some(root) = popup.get_parent_surface() {
@@ -344,6 +347,7 @@ impl XdgShellHandler for State {
             pid: client_pid,
             workspace,
             width_fraction: 0.0,
+            size_mismatch: None,
         });
     }
 
@@ -439,6 +443,29 @@ impl XdgShellHandler for State {
 }
 
 impl State {
+    /// Records when a window stops filling the space it was given, or starts again differently.
+    /// Compares what the window drew with the size it had acknowledged by then, so one that is
+    /// still catching up with a new size is not counted.
+    fn note_size_mismatch(&mut self, window_id: u64, top: &ToplevelSurface) {
+        // A window given no size (a floating dialog) chooses its own.
+        let Some(given) = top.current_state().size else { return };
+        let surface = top.wl_surface();
+        let Some(drawn) = self.natural_size(surface) else { return };
+        let found = SizeMismatch::of((given.w, given.h), drawn, self.min_size(surface));
+        let Some(window) = self.windows.iter_mut().find(|w| w.id == window_id) else { return };
+        if window.size_mismatch == found {
+            return;
+        }
+        window.size_mismatch = found;
+        let Some(found) = found else { return };
+        let label = window.meta.label.clone().unwrap_or_else(|| format!("win-{window_id}"));
+        let title = with_states(surface, |states| {
+            states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().unwrap().lock().unwrap().title.clone()
+        });
+        let detail = format!("{}: {}", title.unwrap_or_default(), found.describe());
+        self.record_wm_span("wm:size-mismatch", &label, detail, harness_core::now_ms(), 0, !found.hides_content());
+    }
+
     fn set_mode(
         &self,
         surface: ToplevelSurface,
