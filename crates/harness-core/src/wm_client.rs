@@ -479,6 +479,16 @@ fn remove_backend(rec: &WmSessionRecord) -> Result<(), String> {
                 return Err(format!("docker rm -f {cname}: {err}"));
             }
         }
+        // Docker gives up the container's host port a moment after `rm` returns (and a removal
+        // "already in progress" has not even finished). Stopping is done when the port is free:
+        // otherwise starting again on the same port fails.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(held) = check_port(rec.port) {
+            if Instant::now() >= deadline {
+                return Err(format!("{cname} was removed but its port was not released: {held}"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     } else if let Some(pid) = rec.pid {
         if native_owner(rec) {
             let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
