@@ -192,7 +192,6 @@ impl State {
         let ws = ws.max(1);
         self.active_workspace = ws;
         self.fullscreen_window = None;
-        self.relayout();
         let next_focus = self
             .windows
             .iter()
@@ -200,6 +199,8 @@ impl State {
             .find(|w| !w.meta.docked && w.workspace == ws && self.mapped(&w.surface))
             .map(|w| (w.id, w.surface.wl_surface().clone()));
         self.set_focus(next_focus);
+        // After the focus moves: the row scrolls to whichever window has it.
+        self.relayout();
         self.frame_changed();
     }
 
