@@ -2,6 +2,7 @@ mod xwayland;
 mod drawer;
 mod rows;
 mod input;
+mod layers;
 mod layout;
 mod palette;
 mod proctrace;
@@ -241,7 +242,7 @@ fn run(options: Options) -> Result<()> {
         )?,
         display,
     };
-    runtime.state.refresh_viewer()?;
+    runtime.state.refresh_viewer();
     runtime.state.loop_handle = Some(handle.clone());
     xwayland::start(&handle, &runtime.display.handle());
 

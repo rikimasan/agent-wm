@@ -885,10 +885,7 @@ impl State {
             }
         }
         if self.viewer_dirty && now.duration_since(self.viewer_updated) >= VIEW_INTERVAL {
-            if let Err(error) = self.refresh_viewer() {
-                eprintln!("agent-wm: viewer frame: {error}");
-                self.viewer_updated = Instant::now();
-            }
+            self.refresh_viewer();
         }
         self.children.retain_mut(|(group, child)| {
             !matches!(child.try_wait(), Ok(Some(_))) || signal_group(*group, 0)

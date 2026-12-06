@@ -98,6 +98,15 @@ fn blend(dest: &mut [u8], src: &[u8]) {
     }
 }
 
+/// The border colour of the window with the keyboard: one for an agent, one for a person.
+pub(crate) fn focus_color(actor: Option<Actor>) -> [u8; 4] {
+    if actor == Some(Actor::Agent) {
+        [0xa8, 0x55, 0xf7, 0xff]
+    } else {
+        [0x38, 0xbd, 0xf8, 0xff]
+    }
+}
+
 pub(crate) struct Frame {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -111,6 +120,10 @@ impl Frame {
             height,
             rgba: BACKGROUND.repeat(width as usize * height as usize),
         }
+    }
+
+    pub(crate) fn filled(width: u32, height: u32, color: [u8; 4]) -> Self {
+        Self { width, height, rgba: color.repeat(width as usize * height as usize) }
     }
 
     pub(crate) fn into_rgba(self) -> Vec<u8> {
@@ -281,11 +294,7 @@ impl Frame {
         let Some(Rect { x, y, width, height }) = rect else {
             return;
         };
-        let color = if actor == Some(Actor::Agent) {
-            [0xa8, 0x55, 0xf7, 0xff]
-        } else {
-            [0x38, 0xbd, 0xf8, 0xff]
-        };
+        let color = focus_color(actor);
         // A 2px border inside `rect`, drawn as four strips. The rect may lie partly or wholly
         // off-screen (windows scrolled out of view, a client-chosen position), so every strip
         // is clipped by `set_rect`.

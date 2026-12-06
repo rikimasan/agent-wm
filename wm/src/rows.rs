@@ -1,11 +1,8 @@
-use std::collections::HashMap;
-
 use crate::{
     layout::{Rect, RowBand, ToolbarItem, TOP_BAR_HEIGHT},
     render::Frame,
     rpc::Actor,
     state::WindowInfo,
-    stream::SurfaceTexture,
     text::{draw_rounded_card, fill_rounded_rect, TextCache},
 };
 
@@ -162,15 +159,13 @@ pub(crate) fn paint_top_bar(
     }
 }
 
-/// Paints the unified Zoomable Rows view:
-/// - `bands.len() == 1`: focused Niri horizontal strip filling 100% of canvas height.
-/// - `bands.len() >= 2`: live interactive multi-row grid (each row gets a crisp 26px header +
-///   its own horizontally scrollable strip of live Wayland windows).
-pub(crate) fn paint_rows_view(
+/// Everything the desktop itself draws beneath the windows: the background, empty rows, each
+/// window's border and backing, and the bar. The windows, the edge markers and whatever floats
+/// above them are separate layers (see `State::layer_list`).
+pub(crate) fn paint_rows_base(
     viewport: (u32, u32),
     bands: &[RowBand],
     windows: &[WindowInfo],
-    surfaces: &HashMap<u64, SurfaceTexture>,
     last_actor: Option<Actor>,
     toolbar: &[ToolbarItem],
     has_chrome: bool,
@@ -260,7 +255,6 @@ pub(crate) fn paint_rows_view(
         // Paint live Wayland windows along this row's horizontal strip (clipped cleanly to `band.content`)
         let clip_l = band.content.x;
         let clip_r = band.content.x + band.content.width;
-        let (hidden_left, hidden_right) = hidden_each_side(row_wins.iter().map(|w| (w.x, w.width)), clip_l, clip_r);
         for win in &row_wins {
             if win.focused {
                 focused_title = win
@@ -304,60 +298,6 @@ pub(crate) fn paint_rows_view(
                 },
                 [0x0e, 0x13, 0x1c, 0xff],
             );
-            if let Some(tex) = surfaces.get(&win.id) {
-                frame.blit_rgba_smooth(
-                    &tex.rgba,
-                    tex.width,
-                    tex.height,
-                    Rect {
-                        x: win.x,
-                        y: win.y,
-                        width: win.width,
-                        height: win.height,
-                    },
-                    band.content,
-                );
-            }
-        }
-        // Say on which side the row continues, and by how many windows.
-        let mid = band.content.y + band.content.height / 2;
-        for (count, label, x) in [
-            (hidden_left, format!("\u{2039} {hidden_left}"), clip_l + 4),
-            (hidden_right, format!("{hidden_right} \u{203a}"), clip_r - 4 - MORE_WIDTH),
-        ] {
-            if count == 0 {
-                continue;
-            }
-            let pill = Rect { x, y: mid - 15, width: MORE_WIDTH, height: 30 };
-            draw_rounded_card(&mut frame, pill, 8, PILL_ACTIVE_BG, FOCUS_HUMAN);
-            let lw = text.measure_bold(&label, 14.0);
-            text.draw_bold(&mut frame, pill.x + (pill.width - lw) / 2, pill.y + 6, &label, 14.0, pill.width - 4, TEXT_PRI);
-        }
-    }
-
-    // Docked overlay (System Timeline drawer) painted on top so horizontal row scroll never bleeds over it
-    for win in windows.iter().filter(|w| w.docked) {
-        frame.fill_rect(
-            Rect {
-                x: win.x - 1,
-                y: win.y,
-                width: 1,
-                height: win.height,
-            },
-            BAR_BORDER,
-        );
-        if let Some(tex) = surfaces.get(&win.id) {
-            frame.blit_rgba_scaled(
-                &tex.rgba,
-                tex.width,
-                tex.height,
-                Rect {
-                    x: win.x,
-                    y: win.y,
-                    width: win.width,
-                    height: win.height,
-                },
-            );
         }
     }
 
@@ -366,6 +306,42 @@ pub(crate) fn paint_rows_view(
     }
     frame
 }
+
+/// The windows of a row that are drawn, with the part of the screen each may cover.
+pub(crate) fn row_windows<'a>(band: &RowBand, windows: &'a [WindowInfo]) -> impl Iterator<Item = &'a WindowInfo> {
+    let (left, right) = (band.content.x, band.content.x + band.content.width);
+    let row = band.workspace_id;
+    windows.iter().filter(move |w| {
+        !w.docked && !w.floating && w.workspace == row && (w.x + w.width).min(right) - w.x.max(left) > 2
+    })
+}
+
+/// The markers that say on which side a row continues, and by how many windows: where each
+/// goes and what it says.
+pub(crate) fn row_markers(band: &RowBand, windows: &[WindowInfo]) -> Vec<(Rect, String)> {
+    let (left, right) = (band.content.x, band.content.x + band.content.width);
+    let row = windows.iter().filter(|w| !w.docked && !w.floating && w.workspace == band.workspace_id);
+    let (hidden_left, hidden_right) = hidden_each_side(row.map(|w| (w.x, w.width)), left, right);
+    let mid = band.content.y + band.content.height / 2;
+    [
+        (hidden_left, format!("\u{2039} {hidden_left}"), left + 4),
+        (hidden_right, format!("{hidden_right} \u{203a}"), right - 4 - MORE_WIDTH),
+    ]
+    .into_iter()
+    .filter(|(count, _, _)| *count > 0)
+    .map(|(_, label, x)| (Rect { x, y: mid - 15, width: MORE_WIDTH, height: 30 }, label))
+    .collect()
+}
+
+/// Paint one marker at `pill` in `frame`.
+pub(crate) fn paint_marker(frame: &mut Frame, pill: Rect, label: &str, text: &mut TextCache) {
+    draw_rounded_card(frame, pill, 8, PILL_ACTIVE_BG, FOCUS_HUMAN);
+    let lw = text.measure_bold(label, 14.0);
+    text.draw_bold(frame, pill.x + (pill.width - lw) / 2, pill.y + 6, label, 14.0, pill.width - 4, TEXT_PRI);
+}
+
+/// The line that separates the docked timeline from the rows.
+pub(crate) const DOCK_EDGE: [u8; 4] = BAR_BORDER;
 
 /// Checks Linux `/proc/<pid>/stat` ancestry so child Wayland clients automatically inherit
 /// metadata/workspace from the spawn that launched them.

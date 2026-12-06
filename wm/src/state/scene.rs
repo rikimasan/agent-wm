@@ -17,11 +17,12 @@ use smithay::{
 
 use crate::{
     drawer::NATIVE_DRAWER_ID,
+    layers::{self, LayerList},
     layout::Rect,
     rows,
     render::{self, Frame},
     stream::SurfaceTexture,
-    viewer::{Cursor, Scene},
+    viewer::{Cursor, Scene, SceneLayer},
 };
 
 use super::{add_points, Hit, Layer, State, Window};
@@ -287,101 +288,164 @@ impl State {
         }
     }
 
-    /// Row mode composes cached per-window textures; draw what must sit above them: floating
-    /// dialogs (with a focus border) and every popup, clipped only by the screen.
-    fn paint_overlays(&self, frame: &mut Frame) {
-        let visible: Vec<u32> = self.visible_row_bands().into_iter().map(|b| b.workspace_id).collect();
-        for window in self.windows.iter().filter(|w| {
-            w.surface.is_dialog() && self.mapped(&w.surface) && !w.meta.docked
-        }) {
-            if let Some(tex) = self.surface_cache.get(&window.id) {
-                frame.blit_rgba_smooth(&tex.rgba, tex.width, tex.height, window.shown, Rect::full(self.size));
+    /// The screen as layers, back to front (see `crate::layers`). Only what changed since the
+    /// last call is drawn again: a window that committed, or the desktop's own parts when
+    /// what they show is different.
+    pub(super) fn layer_list(&mut self) -> LayerList {
+        self.sync_surface_cache();
+        let mut list = LayerList::new(self.size);
+        let screen = Rect::full(self.size);
+        if self.has_workspace_chrome() {
+            self.rows_layers(&mut list);
+        } else {
+            // A single app without the desktop around it: one image, drawn afresh.
+            let frame = self.paint(None);
+            let texture = self.next_chrome_texture(frame.width, frame.height, frame.into_rgba());
+            list.texture(layers::BASE_TEXTURE, &texture, screen, None);
+        }
+        if self.palette.open {
+            let (palette, text) = (&mut self.palette, &mut self.ui_text);
+            let rgba = layers::overlay_rgba(self.size.0, self.size.1, |frame| palette.paint(frame, text));
+            let rev = content_hash(&rgba);
+            if self.menu_texture.as_ref().is_none_or(|texture| texture.rev != rev) {
+                self.menu_texture = Some(SurfaceTexture { width: self.size.0, height: self.size.1, rev, rgba: rgba.into() });
+            }
+            list.texture(layers::MENU_TEXTURE, self.menu_texture.as_ref().unwrap(), screen, None);
+        } else {
+            self.menu_texture = None;
+        }
+        list
+    }
+
+    fn next_chrome_texture(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> SurfaceTexture {
+        self.chrome_rev += 1;
+        SurfaceTexture { width, height, rev: self.chrome_rev, rgba: rgba.into() }
+    }
+
+    fn rows_layers(&mut self, list: &mut LayerList) {
+        let bands = self.visible_row_bands();
+        let windows = self.windows();
+        let toolbar = self.toolbar();
+
+        // Beneath the windows. It is a function of exactly these inputs, so it is painted
+        // again only when one of them differs.
+        let shown: Vec<_> = windows.iter().map(|w| (w.id, w.x, w.y, w.width, w.height, w.focused, w.workspace, w.docked, w.floating, &w.title, &w.app_id, &w.label)).collect();
+        let key = format!("{:?}{bands:?}{toolbar:?}{:?}{shown:?}", self.size, self.last_actor);
+        if self.base_layer.as_ref().is_none_or(|(known, _)| *known != key) {
+            let frame = rows::paint_rows_base(self.size, &bands, &windows, self.last_actor, &toolbar, true, &mut self.ui_text);
+            let texture = self.next_chrome_texture(frame.width, frame.height, frame.into_rgba());
+            self.base_layer = Some((key, texture));
+        }
+        list.texture(layers::BASE_TEXTURE, &self.base_layer.as_ref().unwrap().1, Rect::full(self.size), None);
+
+        for band in &bands {
+            for win in rows::row_windows(band, &windows) {
+                if let Some(texture) = self.surface_cache.get(&win.id) {
+                    let at = Rect { x: win.x, y: win.y, width: win.width, height: win.height };
+                    list.texture(win.id, texture, at, Some(band.content));
+                }
+            }
+        }
+        let mut slot = 0;
+        for band in &bands {
+            for (pill, label) in rows::row_markers(band, &windows) {
+                let text = &mut self.ui_text;
+                let texture = self.marker_textures.entry(label.clone()).or_insert_with(|| {
+                    let at = Rect { x: 0, y: 0, ..pill };
+                    let rgba = layers::overlay_rgba(pill.width as u32, pill.height as u32, |frame| rows::paint_marker(frame, at, &label, text));
+                    SurfaceTexture { width: pill.width as u32, height: pill.height as u32, rev: content_hash(label.as_bytes()), rgba: rgba.into() }
+                });
+                list.texture(layers::MARKER_TEXTURES - slot, texture, pill, None);
+                slot += 1;
+            }
+        }
+        // The docked timeline sits over the rows, so a row scrolled sideways never shows through.
+        for win in windows.iter().filter(|w| w.docked) {
+            list.fill(rows::DOCK_EDGE, Rect { x: win.x - 1, y: win.y, width: 1, height: win.height });
+            if let Some(texture) = self.surface_cache.get(&win.id) {
+                list.texture(win.id, texture, Rect { x: win.x, y: win.y, width: win.width, height: win.height }, None);
+            }
+        }
+        // Floating dialogs, each with a border when it has the keyboard.
+        for window in self.windows.iter().filter(|w| w.surface.is_dialog() && self.mapped(&w.surface) && !w.meta.docked) {
+            if let Some(texture) = self.surface_cache.get(&window.id) {
+                list.texture(window.id, texture, window.shown, None);
             }
             if self.focused == Some(window.id) {
-                frame.focus_border(Some(window.shown), self.last_actor);
+                list.border(render::focus_color(self.last_actor), window.shown, 2);
             }
         }
-        for window in self
-            .windows
-            .iter()
-            .filter(|w| self.mapped(&w.surface) && (w.meta.docked || visible.contains(&w.workspace)))
-        {
+        self.popup_layers(list, &bands);
+    }
+
+    /// Menus and tooltips, above everything and clipped only by the screen.
+    fn popup_layers(&mut self, list: &mut LayerList, bands: &[crate::layout::RowBand]) {
+        let mut drawn = Vec::new();
+        for window in self.windows.iter().filter(|w| {
+            self.mapped(&w.surface) && (w.meta.docked || bands.iter().any(|band| band.workspace_id == w.workspace))
+        }) {
+            // A menu of a window in the overview cannot be used there, and is left out.
+            if window.shrunk() {
+                continue;
+            }
             for (_, layer, popup) in self.scene_layers(Some(window.id)) {
-                if !popup {
-                    continue;
+                if popup {
+                    drawn.push((layer.surface.id(), add_points(layer.origin, self.pixels[&layer.surface.id()].offset), window.surface_rev));
                 }
-                let pixels = &self.pixels[&layer.surface.id()];
-                let loc = add_points(layer.origin, pixels.offset);
-                // A menu of a window in the overview cannot be used there, and is left out.
-                if window.shrunk() {
-                    continue;
-                }
-                frame.draw(&pixels.pixels, loc, pixels.scale, pixels.transform, None);
             }
         }
+        self.popup_textures.retain(|surface, _| drawn.iter().any(|(id, _, _)| id == surface));
+        for (surface, at, rev) in drawn {
+            let pixels = &self.pixels[&surface];
+            let size = pixels.size();
+            if size.w <= 0 || size.h <= 0 {
+                continue;
+            }
+            let (width, height) = (size.w as u32, size.h as u32);
+            let next_id = &mut self.next_popup_texture;
+            let (id, texture) = self.popup_textures.entry(surface).or_insert_with(|| {
+                *next_id += 1;
+                (layers::POPUP_TEXTURES + *next_id, SurfaceTexture { width: 0, height: 0, rev: u64::MAX, rgba: Vec::new().into() })
+            });
+            if texture.rev != rev || texture.width != width || texture.height != height {
+                let rgba = layers::overlay_rgba(width, height, |frame| {
+                    frame.draw(&pixels.pixels, (0, 0).into(), pixels.scale, pixels.transform, None);
+                });
+                *texture = SurfaceTexture { width, height, rev, rgba: rgba.into() };
+            }
+            list.texture(*id, texture, Rect { x: at.x, y: at.y, width: size.w, height: size.h }, None);
+        }
     }
 
+    /// The whole screen as one image, as screenshots show it.
     fn paint_output(&mut self) -> Frame {
-        self.sync_surface_cache();
-        let toolbar = self.toolbar();
-        let windows = self.windows();
-        let mut frame = if self.has_workspace_chrome() {
-            let bands = self.visible_row_bands();
-            rows::paint_rows_view(
-                self.size,
-                &bands,
-                &windows,
-                &self.surface_cache,
-                self.last_actor,
-                &toolbar,
-                true,
-                &mut self.ui_text,
-            )
-        } else {
-            self.paint(None)
-        };
-        if self.has_workspace_chrome() {
-            self.paint_overlays(&mut frame);
-        }
-        self.palette.paint(&mut frame, &mut self.ui_text);
-        frame
+        self.layer_list().compose()
     }
 
-    fn publish_viewer(&mut self, png: Vec<u8>, width: u32, height: u32, rgba: Vec<u8>) {
+    /// Hand viewers the screen as it is now. Nothing is composed here: whoever shows it does that.
+    pub(crate) fn refresh_viewer(&mut self) {
+        if self.viewer.is_none() {
+            return;
+        }
+        let layers = self.layer_list();
         self.published_seq = self.frame_seq;
-        self.sync_surface_cache();
+        let scene = Scene {
+            width: self.size.0,
+            height: self.size.1,
+            frame_seq: self.frame_seq,
+            layout: self.layout,
+            windows: self.windows(),
+            toolbar: self.toolbar(),
+            cursor: self.cursor,
+            last_actor: self.last_actor.map(|actor| actor.as_str().into()),
+            last_click: self.last_click,
+            layers: layers.layers.iter().map(SceneLayer::from).collect(),
+        };
         if let Some(viewer) = &self.viewer {
-            viewer.publish(
-                png,
-                width,
-                height,
-                rgba,
-                Scene {
-                    width: self.size.0,
-                    height: self.size.1,
-                    frame_seq: self.frame_seq,
-                    layout: self.layout,
-                    windows: self.windows(),
-                    toolbar: self.toolbar(),
-                    cursor: self.cursor,
-                    last_actor: self.last_actor.map(|actor| actor.as_str().into()),
-                    last_click: self.last_click,
-                },
-                self.surface_cache.clone(),
-            );
-            self.viewer_dirty = false;
-            self.viewer_updated = Instant::now();
+            viewer.publish(layers, scene);
         }
-    }
-
-    pub(crate) fn refresh_viewer(&mut self) -> Result<(), png::EncodingError> {
-        if self.viewer.is_some() {
-            let frame = self.paint_output();
-            let png = frame.png()?;
-            let (w, h) = (frame.width, frame.height);
-            self.publish_viewer(png, w, h, frame.into_rgba());
-        }
-        Ok(())
+        self.viewer_dirty = false;
+        self.viewer_updated = Instant::now();
     }
 
     pub(crate) fn update_viewer_cursor(&mut self, x: f64, y: f64) {
@@ -418,9 +482,16 @@ impl State {
             response["base64"] = json!(STANDARD.encode(&png));
         }
         if window_id.is_none() {
-            let (w, h) = (frame.width, frame.height);
-            self.publish_viewer(png, w, h, frame.into_rgba());
+            self.refresh_viewer();
         }
         Ok(response)
     }
+}
+
+/// A number that differs when the bytes do.
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }

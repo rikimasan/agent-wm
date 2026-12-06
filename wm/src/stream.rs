@@ -80,16 +80,13 @@ pub(crate) fn serve_stream(stream: &mut TcpStream, shared: &Shared) -> io::Resul
             } else {
                 seen_revision = Some(guard.revision);
                 let scene = guard.scene.clone();
-                let mut dirty = Vec::new();
-                if let Some(ref sc) = scene {
-                    for win in &sc.windows {
-                        if let Some(tex) = guard.surfaces.get(&win.id) {
-                            if sent_revs.get(&win.id).copied() != Some(tex.rev) {
-                                dirty.push((win.id, tex.clone()));
-                            }
-                        }
-                    }
-                }
+                // Each texture goes out once, and again only when it changes.
+                let dirty = guard
+                    .layers
+                    .textures()
+                    .filter(|(id, texture)| sent_revs.get(id).copied() != Some(texture.rev))
+                    .map(|(id, texture)| (id, texture.clone()))
+                    .collect();
                 (scene, dirty)
             }
         };
@@ -99,7 +96,8 @@ pub(crate) fn serve_stream(stream: &mut TcpStream, shared: &Shared) -> io::Resul
                 write_surface_frame(stream, win_id, &tex)?;
                 sent_revs.insert(win_id, tex.rev);
             }
-            sent_revs.retain(|id, _| scene.windows.iter().any(|w| w.id == *id));
+            let used: std::collections::HashSet<&str> = scene.layers.iter().filter_map(|layer| layer.texture.as_deref()).collect();
+            sent_revs.retain(|id, _| used.contains(id.to_string().as_str()));
             let json_bytes = serde_json::to_vec(&scene)?;
             write_frame(stream, MSG_SCENE_JSON, &json_bytes)?;
             stream.flush()?;

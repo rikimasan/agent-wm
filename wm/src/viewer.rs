@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
     sync::{Arc, Condvar, Mutex},
@@ -11,10 +10,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    layout::{LayoutMode, ToolbarItem},
+    layers::{Content, Layer, LayerList},
+    layout::{LayoutMode, Rect, ToolbarItem},
     rpc::{self, Actor},
     state::WindowInfo,
-    stream::{self, SurfaceTexture},
+    stream,
 };
 
 #[derive(Clone, Serialize)]
@@ -30,6 +30,35 @@ pub(crate) struct Scene {
     pub(crate) cursor: Option<Cursor>,
     pub(crate) last_actor: Option<String>,
     pub(crate) last_click: Option<Click>,
+    /// The screen, back to front. Whoever shows it places these and draws nothing else.
+    pub(crate) layers: Vec<SceneLayer>,
+}
+
+/// One layer as a viewer is told of it: a texture it has been sent (`texture` and `rev`) or a
+/// plain colour, where it goes (`dst`) and what it may cover (`clip`), both `[x, y, width, height]`.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SceneLayer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) texture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) color: Option<[u8; 4]>,
+    pub(crate) dst: [i32; 4],
+    pub(crate) clip: [i32; 4],
+}
+
+impl From<&Layer> for SceneLayer {
+    fn from(layer: &Layer) -> Self {
+        let rect = |r: Rect| [r.x, r.y, r.width, r.height];
+        // Ids and revisions use all 64 bits, more than a JSON number keeps exactly.
+        let (texture, rev, color) = match &layer.content {
+            Content::Texture { id, texture } => (Some(id.to_string()), Some(texture.rev.to_string()), None),
+            Content::Fill(color) => (None, None, Some(*color)),
+        };
+        Self { texture, rev, color, dst: rect(layer.dst), clip: rect(layer.clip) }
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -49,13 +78,48 @@ pub(crate) struct Click {
 
 #[derive(Default)]
 pub(crate) struct Snapshot {
-    pub(crate) png: Arc<[u8]>,
-    pub(crate) frame_rgba: Arc<[u8]>,
-    pub(crate) frame_width: u32,
-    pub(crate) frame_height: u32,
+    pub(crate) layers: LayerList,
+    /// Counts changes to `layers` alone.
+    layers_revision: u64,
     pub(crate) scene: Option<Scene>,
-    pub(crate) surfaces: HashMap<u64, SurfaceTexture>,
+    /// Counts every change, the pointer's included.
     pub(crate) revision: u64,
+    /// The screen as one image, made when someone asks for it and kept until it changes.
+    composed: Option<Composed>,
+}
+
+#[derive(Clone)]
+struct Composed {
+    layers_revision: u64,
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
+    png: Option<Arc<[u8]>>,
+}
+
+impl Shared {
+    /// The screen as one image. Composing happens here, on the asking thread, and not at all
+    /// when nobody asks.
+    fn composed(&self, with_png: bool) -> Option<Composed> {
+        let (layers, revision) = {
+            let snapshot = self.snapshot.lock().unwrap();
+            snapshot.scene.as_ref()?;
+            match &snapshot.composed {
+                Some(known) if known.layers_revision == snapshot.layers_revision && (known.png.is_some() || !with_png) => {
+                    return Some(known.clone());
+                }
+                _ => (snapshot.layers.clone(), snapshot.layers_revision),
+            }
+        };
+        let frame = layers.compose();
+        let png = if with_png { Some(Arc::from(frame.png().ok()?)) } else { None };
+        let composed = Composed { layers_revision: revision, width: frame.width, height: frame.height, rgba: frame.into_rgba().into(), png };
+        let mut snapshot = self.snapshot.lock().unwrap();
+        if snapshot.layers_revision == revision {
+            snapshot.composed = Some(composed.clone());
+        }
+        Some(composed)
+    }
 }
 
 #[derive(Default)]
@@ -106,22 +170,11 @@ impl Viewer {
         self.0.changed.notify_all();
     }
 
-    pub(crate) fn publish(
-        &self,
-        png: Vec<u8>,
-        frame_width: u32,
-        frame_height: u32,
-        frame_rgba: Vec<u8>,
-        scene: Scene,
-        surfaces: HashMap<u64, SurfaceTexture>,
-    ) {
+    pub(crate) fn publish(&self, layers: LayerList, scene: Scene) {
         self.update(|snapshot| {
-            snapshot.png = png.into();
-            snapshot.frame_width = frame_width;
-            snapshot.frame_height = frame_height;
-            snapshot.frame_rgba = frame_rgba.into();
+            snapshot.layers = layers;
+            snapshot.layers_revision += 1;
             snapshot.scene = Some(scene);
-            snapshot.surfaces = surfaces;
         });
     }
 
@@ -228,42 +281,27 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
                         let n: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                         (n.len() == 4 && n[2] > 0 && n[3] > 0).then(|| [n[0], n[1], n[2], n[3]])
                     });
-                let png = {
-                    let s = shared.snapshot.lock().unwrap();
-                    if let Some([cx, cy, cw, ch]) = crop.filter(|_| !s.frame_rgba.is_empty()) {
-                        let (x0, y0) = (cx.min(s.frame_width - 1), cy.min(s.frame_height - 1));
-                        let (w, h) = (cw.min(s.frame_width - x0), ch.min(s.frame_height - y0));
-                        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                        for row in y0..y0 + h {
-                            let start = ((row * s.frame_width + x0) * 4) as usize;
-                            rgba.extend_from_slice(&s.frame_rgba[start..start + (w * 4) as usize]);
+                let png: Arc<[u8]> = match shared.composed(true) {
+                    None => Arc::from(Vec::new()),
+                    Some(s) => {
+                        let whole = s.png.clone().unwrap_or_else(|| Arc::from(Vec::new()));
+                        if let Some([cx, cy, cw, ch]) = crop {
+                            let (x0, y0) = (cx.min(s.width - 1), cy.min(s.height - 1));
+                            let (w, h) = (cw.min(s.width - x0), ch.min(s.height - y0));
+                            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                            for row in y0..y0 + h {
+                                let start = ((row * s.width + x0) * 4) as usize;
+                                rgba.extend_from_slice(&s.rgba[start..start + (w * 4) as usize]);
+                            }
+                            crate::render::Frame { width: w, height: h, rgba }.png().map(Arc::from).unwrap_or(whole)
+                        } else if let Some(mw) = max_w.filter(|&mw| s.width > mw) {
+                            let out_h = ((u64::from(s.height) * u64::from(mw) + u64::from(s.width) / 2) / u64::from(s.width)).max(1) as u32;
+                            let mut scaled = crate::render::Frame::new(mw, out_h);
+                            scaled.blit_rgba_scaled(&s.rgba, s.width, s.height, Rect { x: 0, y: 0, width: mw as i32, height: out_h as i32 });
+                            scaled.png().map(Arc::from).unwrap_or(whole)
+                        } else {
+                            whole
                         }
-                        crate::render::Frame { width: w, height: h, rgba }
-                            .png()
-                            .map(Arc::<[u8]>::from)
-                            .unwrap_or_else(|_| s.png.clone())
-                    } else if let Some(mw) = max_w.filter(|&mw| s.frame_width > mw && s.frame_height > 0 && !s.frame_rgba.is_empty()) {
-                        let out_h = ((u64::from(s.frame_height) * u64::from(mw) + u64::from(s.frame_width) / 2)
-                            / u64::from(s.frame_width))
-                            .max(1) as u32;
-                        let mut scaled = crate::render::Frame::new(mw, out_h);
-                        scaled.blit_rgba_scaled(
-                            &s.frame_rgba,
-                            s.frame_width,
-                            s.frame_height,
-                            crate::layout::Rect {
-                                x: 0,
-                                y: 0,
-                                width: mw as i32,
-                                height: out_h as i32,
-                            },
-                        );
-                        scaled
-                            .png()
-                            .map(Arc::<[u8]>::from)
-                            .unwrap_or_else(|_| s.png.clone())
-                    } else {
-                        s.png.clone()
                     }
                 };
                 if png.is_empty() {
@@ -273,10 +311,8 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
                 }
             }
             (Some("GET"), Some("/frame.rgba")) => {
-                let (rgba, w, h, rev) = {
-                    let s = shared.snapshot.lock().unwrap();
-                    (s.frame_rgba.clone(), s.frame_width, s.frame_height, s.revision)
-                };
+                let rev = shared.snapshot.lock().unwrap().revision;
+                let (rgba, w, h) = shared.composed(false).map_or((Arc::from(Vec::new()), 0, 0), |c| (c.rgba, c.width, c.height));
                 if rgba.is_empty() || w == 0 || h == 0 {
                     respond(&mut stream, "503 Service Unavailable", "text/plain", b"Waiting for first frame", keep_alive)?;
                 } else {
@@ -311,7 +347,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, tx: &rpc::Sender) -> io::Result
                     if !keep_alive { return Ok(()); }
                     continue;
                 };
-                let surface = shared.snapshot.lock().unwrap().surfaces.get(&id).cloned();
+                let surface = shared.snapshot.lock().unwrap().layers.textures().find(|(texture, _)| *texture == id).map(|(_, texture)| texture.clone());
                 if let Some(tex) = surface {
                     write!(
                         stream,
