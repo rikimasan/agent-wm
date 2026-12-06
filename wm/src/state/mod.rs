@@ -106,6 +106,8 @@ pub(super) struct Window {
     pub(super) size_mismatch_since: Option<u64>,
     /// The minimum size the layout last saw this window declare.
     pub(super) min_size: (i32, i32),
+    /// In a row that is not on screen, so `shown` is only where it last was.
+    pub(super) off_screen: bool,
 }
 
 pub(super) struct PendingSpawn {
@@ -138,6 +140,9 @@ pub(crate) struct WindowInfo {
     /// Transient dialog (xdg parent set): floats centered over its parent instead of tiling.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) floating: bool,
+    /// In a row that is not on screen; its position is where it last was shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) off_screen: bool,
 }
 
 pub(super) struct SurfacePixels {
@@ -621,6 +626,7 @@ impl State {
                     status: window.meta.status.clone(),
                     docked: window.meta.docked,
                     floating: window.surface.is_dialog(),
+                    off_screen: window.off_screen,
                 }
             })
             .collect();
@@ -642,6 +648,7 @@ impl State {
                 status: Some("running".into()),
                 docked: true,
                 floating: false,
+                off_screen: false,
             });
         }
         out

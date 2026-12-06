@@ -250,7 +250,7 @@ impl State {
                             && present(w)
                     })
                     .map(|w| {
-                        let (min_width, _) = self.min_size(w.surface.wl_surface());
+                        let (min_width, _) = w.surface.min_size();
                         (w.id, Column { fraction: w.width_fraction, min_width })
                     })
                     .collect();
@@ -365,8 +365,11 @@ impl State {
             } else if let Some(&placed) = rect_by_id.get(&window.id) {
                 placed
             } else {
+                // Its row is not on screen: it has no place there, only the one it last had.
+                window.off_screen = true;
                 continue;
             };
+            window.off_screen = false;
             window.shown = shown;
             let resized = window.rect.width != rect.width || window.rect.height != rect.height;
             window.rect = rect;

@@ -206,6 +206,17 @@ impl WindowSurface {
         }
     }
 
+    /// Smallest the window says it can be drawn, 0 where it sets no limit.
+    pub(super) fn min_size(&self) -> (i32, i32) {
+        let min = match self {
+            Self::Xdg(toplevel) => {
+                with_states(toplevel.wl_surface(), |states| states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>().current().min_size)
+            }
+            Self::X11 { window, .. } => window.min_size().unwrap_or_default(),
+        };
+        (min.w.max(0), min.h.max(0))
+    }
+
     /// The size the window was given and has acknowledged, when no newer one is on its way to
     /// it. `None` while it is catching up, or if it was left to choose its own size.
     pub(super) fn settled_size(&self) -> Option<(i32, i32)> {

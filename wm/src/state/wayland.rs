@@ -200,7 +200,7 @@ impl CompositorHandler for State {
             // A window in a row that changes the least size it can be drawn at may need more room,
             // or free some (apps often state their minimum only after their first frame).
             if mapped && previously_mapped && !top.is_dialog() {
-                let min = self.min_size(surface);
+                let min = top.min_size();
                 let known = self.windows.iter_mut().find(|w| w.id == window_id).map(|w| std::mem::replace(&mut w.min_size, min));
                 if known.is_some_and(|known| known != min) {
                     self.relayout();
@@ -449,6 +449,7 @@ impl State {
             size_mismatch: None,
             size_mismatch_since: None,
             min_size: (0, 0),
+            off_screen: false,
         });
         id
     }
@@ -463,7 +464,7 @@ impl State {
         let Some(given) = top.settled_size() else { return };
         let surface = top.wl_surface();
         let Some(drawn) = self.natural_size(surface) else { return };
-        let found = SizeMismatch::of(given, drawn, self.min_size(surface));
+        let found = SizeMismatch::of(given, drawn, top.min_size());
         let Some(window) = self.windows.iter_mut().find(|w| w.id == window_id) else { return };
         if window.size_mismatch == found {
             return;
