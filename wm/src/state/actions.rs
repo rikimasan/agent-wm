@@ -22,7 +22,7 @@ use harness_core::now_ms;
 
 use crate::{
     drawer::NATIVE_DRAWER_ID,
-    input,
+    input::{self, KeyOutcome},
     layout::{LayoutMode, Rect, WindowMeta, TOP_BAR_HEIGHT},
     render,
     rpc::{self, Actor, Operation, Reply, ReplySender, Request},
@@ -34,14 +34,6 @@ use super::HeldClipboard;
 use super::{
     signal_group, KeyScript, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL,
 };
-
-/// How a `type`/`key` request is carried out.
-enum Keyboard {
-    /// Handled by the compositor itself (menu text, compositor shortcuts).
-    Done(Value),
-    /// Keystrokes for the focused client, then this reply.
-    Script(Vec<input::KeyStep>, Value),
-}
 
 impl State {
     pub(super) fn is_tiled(&self) -> bool {
@@ -254,15 +246,8 @@ impl State {
                 viewer.set_actor(actor);
             }
         }
-        // A run of Alt+Tab lasts until something else is done with the mouse or keyboard.
-        let ends_cycle = match &op {
-            Operation::Key { key } => super::toolbar::window_cycle_step(key).is_none(),
-            // Tab, and the Alt and Shift held with it.
-            Operation::RawKey { code, .. } => !matches!(code, 15 | 56 | 100 | 42 | 54),
-            Operation::Click { .. } | Operation::Drag { .. } | Operation::Scroll { .. } | Operation::Type { .. } => true,
-            _ => false,
-        };
-        if ends_cycle {
+        // A run of Alt+Tab lasts until something else is done; the keyboard ends it for keys.
+        if matches!(op, Operation::Click { .. } | Operation::Drag { .. } | Operation::Scroll { .. }) {
             self.end_window_cycle();
         }
         let result = match op {
@@ -294,9 +279,8 @@ impl State {
             op @ (Operation::Type { .. } | Operation::Key { .. }) => {
                 let span = if matches!(op, Operation::Type { .. }) { "type" } else { "key" };
                 let start_ms = now_ms();
-                match self.keyboard_op(op) {
-                    Ok(Keyboard::Done(payload)) => Ok(payload),
-                    Ok(Keyboard::Script(steps, payload)) => {
+                match self.plan_keys(op) {
+                    Ok((steps, payload)) => {
                         self.key_scripts.push_back(KeyScript {
                             id,
                             response,
@@ -574,14 +558,13 @@ impl State {
                 self.scroll(wx, wy, dx, dy);
             }
             Operation::RawKey { code, pressed } => {
-                if let Some(res) = self.try_wm_raw_key(code, pressed)? {
-                    return Ok(res);
-                }
-                self.raw_key(code, pressed);
-                if pressed {
-                    if let Some(wid) = self.focused {
-                        self.pending_input.insert(wid, (now_ms(), Instant::now(), "key"));
-                    }
+                let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+                let outcome = self.key_event(code, state)?;
+                self.flush_input();
+                match outcome {
+                    KeyOutcome::Kept(done) => return Ok(done.unwrap_or_else(|| json!({}))),
+                    KeyOutcome::ToApp if pressed => self.note_input_to_focused("key"),
+                    KeyOutcome::ToApp => {}
                 }
             }
             Operation::Focus { window_id } => {
@@ -638,31 +621,21 @@ impl State {
         Ok(json!({}))
     }
 
-    /// `type` and `key`: handled at once by the menu or a compositor shortcut, otherwise
-    /// planned as timed keystrokes for the focused client.
-    fn keyboard_op(&mut self, op: Operation) -> crate::Result<Keyboard> {
-        let (steps, payload, label) = match op {
-            Operation::Type { text } => {
-                if self.palette.open {
-                    self.palette.push_text(&text);
-                    self.frame_changed();
-                    return Ok(Keyboard::Done(json!({ "paletteQuery": self.palette.query })));
-                }
-                let steps = input::plan_text(&text)?;
-                (steps, json!({ "chars": text.chars().count() }), "type")
-            }
-            Operation::Key { key } => {
-                if let Some(res) = self.try_wm_key_combo(&key)? {
-                    return Ok(Keyboard::Done(res));
-                }
-                (input::plan_key(&key)?, json!({}), "key")
-            }
+    /// `type` and `key` become timed keystrokes, like a person's. The keyboard decides what
+    /// each one does when it is pressed.
+    fn plan_keys(&mut self, op: Operation) -> crate::Result<(Vec<input::KeyStep>, Value)> {
+        Ok(match op {
+            Operation::Type { text } => (input::plan_text(&text)?, json!({ "chars": text.chars().count() })),
+            Operation::Key { key } => (input::plan_key(&key)?, json!({})),
             _ => unreachable!(),
-        };
+        })
+    }
+
+    /// Start timing how long the focused window takes to answer input.
+    fn note_input_to_focused(&mut self, label: &'static str) {
         if let Some(wid) = self.focused {
             self.pending_input.insert(wid, (now_ms(), Instant::now(), label));
         }
-        Ok(Keyboard::Script(steps, payload))
     }
 
     /// Send the keystrokes that are due, one batch per moment, and reply to each finished
@@ -680,12 +653,37 @@ impl State {
                 script.steps.pop_front();
             }
             let finished = script.steps.is_empty();
+            let label = script.span;
+            let mut outcome = Ok(None);
             for step in &due {
                 let state = if step.pressed { KeyState::Pressed } else { KeyState::Released };
-                self.key_event(step.code, state);
+                match self.key_event(step.code, state) {
+                    Ok(KeyOutcome::Kept(Some(done))) => outcome = Ok(Some(done)),
+                    Ok(KeyOutcome::Kept(None)) => {}
+                    Ok(KeyOutcome::ToApp) if step.pressed => self.note_input_to_focused(label),
+                    Ok(KeyOutcome::ToApp) => {}
+                    Err(error) => outcome = Err(error),
+                }
             }
             if !due.is_empty() {
                 self.flush_input();
+            }
+            let script = self.key_scripts.front_mut().unwrap();
+            match outcome {
+                // What the desktop did with the keys is the request's answer.
+                Ok(Some(done)) => script.payload = done,
+                Ok(None) => {}
+                Err(error) => {
+                    // The desktop could not do what the keys asked. Let go of whatever is held.
+                    let script = self.key_scripts.pop_front().unwrap();
+                    for step in script.steps.iter().filter(|step| !step.pressed) {
+                        let _ = self.key_event(step.code, KeyState::Released);
+                    }
+                    self.flush_input();
+                    self.record_wm_span(&format!("wm:{}", script.span), script.span, error.to_string(), script.start_ms, 0, false);
+                    let _ = script.response.send(Reply::Value(rpc::failure(script.id, error)));
+                    continue;
+                }
             }
             if !finished {
                 return;

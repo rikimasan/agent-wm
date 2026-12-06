@@ -1,7 +1,7 @@
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
     input::{
-        keyboard::{FilterResult, Keycode},
+        keyboard::{FilterResult, Keycode, Keysym},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
     utils::SERIAL_COUNTER,
@@ -9,7 +9,18 @@ use smithay::{
 
 use std::time::Duration;
 
-use crate::state::State;
+use crate::state::{
+    shortcuts::{self, DesktopKey},
+    State,
+};
+
+/// Where a key event went.
+pub(crate) enum KeyOutcome {
+    /// To the focused window.
+    ToApp,
+    /// The desktop kept it; a press it acted on carries what it did.
+    Kept(Option<serde_json::Value>),
+}
 
 const CTRL: u32 = 29;
 const SHIFT: u32 = 42;
@@ -95,7 +106,7 @@ impl State {
             codes.reverse();
         }
         for c in codes {
-            self.key_event(c, if pressed { KeyState::Pressed } else { KeyState::Released });
+            self.key_event(c, if pressed { KeyState::Pressed } else { KeyState::Released }).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -134,27 +145,39 @@ impl State {
         pointer.frame(self);
     }
 
-    pub(crate) fn key_event(&mut self, evdev: u32, state: KeyState) {
-        self.keyboard.clone().input::<(), _>(
+    /// One key going down or up, from anyone: an agent's planned keystrokes or a viewer's
+    /// keyboard. The desktop keeps its own shortcuts here and nowhere else; everything else
+    /// goes to the focused window.
+    pub(crate) fn key_event(&mut self, evdev: u32, state: KeyState) -> crate::Result<KeyOutcome> {
+        let pressed = state == KeyState::Pressed;
+        let release_kept = !pressed && self.kept_keys.remove(&evdev);
+        let kept = self.keyboard.clone().input(
             self,
             Keycode::new(evdev + 8),
             state,
             SERIAL_COUNTER.next_serial(),
             self.time(),
-            |_, _, _| FilterResult::Forward,
-        );
-    }
-
-    pub(crate) fn raw_key(&mut self, evdev: u32, pressed: bool) {
-        self.key_event(
-            evdev,
-            if pressed {
-                KeyState::Pressed
-            } else {
-                KeyState::Released
+            |state, modifiers, handle| {
+                if !pressed {
+                    return if release_kept { FilterResult::Intercept(None) } else { FilterResult::Forward };
+                }
+                let key = handle.raw_syms().first().copied().unwrap_or(Keysym::NoSymbol);
+                let desktop = shortcuts::desktop_key(state.showing(), modifiers, key, handle.modified_sym());
+                // A run of Alt+Tab lasts until some other key is pressed.
+                if !key.is_modifier_key() && !matches!(desktop, Some(DesktopKey::CycleWindows(_))) {
+                    state.end_window_cycle();
+                }
+                desktop.map_or(FilterResult::Forward, |key| FilterResult::Intercept(Some(key)))
             },
         );
-        self.flush_input();
+        Ok(match kept {
+            None => KeyOutcome::ToApp,
+            Some(None) => KeyOutcome::Kept(None),
+            Some(Some(key)) => {
+                self.kept_keys.insert(evdev);
+                KeyOutcome::Kept(Some(self.run_desktop_key(key)?))
+            }
+        })
     }
 }
 

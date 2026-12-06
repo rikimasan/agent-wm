@@ -14,7 +14,10 @@ use crate::{
 };
 
 
-use super::{PendingSpawn, State, Window};
+use super::{
+    shortcuts::{DesktopKey, MenuKey, Showing},
+    PendingSpawn, State, Window,
+};
 
 /// Where the layout puts a window.
 #[derive(Clone, Copy)]
@@ -32,15 +35,6 @@ impl Placement {
     /// A window drawn at its own size.
     fn at(rect: Rect, alone: bool) -> Self {
         Self { rect, alone, shown: rect }
-    }
-}
-
-/// Which way a key combination steps through the windows, if it is Alt+Tab or Alt+Shift+Tab.
-pub(super) fn window_cycle_step(combo: &str) -> Option<isize> {
-    match combo.trim().to_ascii_lowercase().as_str() {
-        "alt+tab" => Some(1),
-        "alt+shift+tab" | "shift+alt+tab" => Some(-1),
-        _ => None,
     }
 }
 
@@ -87,13 +81,6 @@ mod window_cycle_tests {
         assert_eq!(cycle_step(&[], None, 1), None);
     }
 
-    #[test]
-    fn only_alt_tab_steps_through_windows() {
-        assert_eq!(window_cycle_step("alt+Tab"), Some(1));
-        assert_eq!(window_cycle_step("alt+shift+Tab"), Some(-1));
-        assert_eq!(window_cycle_step("alt+Up"), None);
-        assert_eq!(window_cycle_step("super+Tab"), None);
-    }
 }
 
 impl State {
@@ -688,7 +675,7 @@ impl State {
 
     /// Any other input ends a run of Alt+Tab: the window arrived at becomes the most recent,
     /// and the ones passed on the way keep their places.
-    pub(super) fn end_window_cycle(&mut self) {
+    pub(crate) fn end_window_cycle(&mut self) {
         if let Some(order) = self.window_cycle.take() {
             self.focus_history = order.into_iter().rev().filter(|id| Some(*id) != self.focused).collect();
             self.focus_history.extend(self.focused);
@@ -796,323 +783,104 @@ impl State {
         self.relayout();
     }
 
-    pub(super) fn try_wm_key_combo(&mut self, combo: &str) -> crate::Result<Option<Value>> {
-        let lower = combo.trim().to_ascii_lowercase();
+    pub(crate) fn showing(&self) -> Showing {
+        Showing { menu: self.palette.open, drawer: self.drawer.is_open(), rows: self.has_workspace_chrome() }
+    }
 
-        // Alt belongs to the apps (Alt+F4, Alt+Up, menu letters). Alt+Tab alone is the desktop's.
-        if let Some(delta) = window_cycle_step(&lower) {
-            if !self.has_workspace_chrome() {
-                return Ok(None);
+    /// Carry out a key press the desktop kept (see `shortcuts::desktop_key`).
+    pub(crate) fn run_desktop_key(&mut self, key: DesktopKey) -> crate::Result<Value> {
+        Ok(match key {
+            DesktopKey::CycleWindows(delta) => {
+                self.palette.close();
+                self.cycle_windows(delta);
+                json!({ "shortcut": "switch-window", "focused": self.focused, "row": self.active_workspace })
             }
-            self.palette.close();
-            self.cycle_windows(delta);
-            return Ok(Some(json!({ "shortcut": "switch-window", "focused": self.focused, "row": self.active_workspace })));
-        }
-
-        // Command Palette keyboard routing when open
-        if self.palette.open {
-            match lower.as_str() {
-                "escape" | "esc" => {
-                    self.palette.close();
-                    self.frame_changed();
-                    return Ok(Some(json!({ "palette": false })));
-                }
-                "enter" | "return" => {
-                    if let Some(act) = self.palette.confirm() {
-                        self.frame_changed();
-                        return self.execute_palette_action(act).map(Some);
-                    }
-                    self.frame_changed();
-                    return Ok(Some(json!({ "palette": false })));
-                }
-                "backspace" => {
-                    self.palette.backspace();
-                    self.frame_changed();
-                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
-                }
-                "up" => {
-                    self.palette.move_selection(-1);
-                    self.frame_changed();
-                    return Ok(Some(json!({ "paletteSelected": self.palette.selected })));
-                }
-                "down" => {
-                    self.palette.move_selection(1);
-                    self.frame_changed();
-                    return Ok(Some(json!({ "paletteSelected": self.palette.selected })));
-                }
-                "ctrl+a" => {
-                    self.palette.select_all();
-                    self.frame_changed();
-                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
-                }
-                "ctrl+backspace" => {
-                    self.palette.delete_word();
-                    self.frame_changed();
-                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
-                }
-                // A single key types itself, as it does for a person typing in the box.
-                k if k == "space" || combo.trim().chars().count() == 1 => {
-                    let ch = if k == "space" { " ".to_string() } else { combo.trim().to_string() };
-                    self.palette.push_text(&ch);
-                    self.frame_changed();
-                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
-                }
-                // Super shortcuts are handled below; any other key stays in the Menu instead of
-                // reaching the window behind it.
-                k if !(k.starts_with("super+") || k.starts_with("meta+")) => {
-                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
-                }
-                _ => {}
+            DesktopKey::Menu(key) => return self.run_menu_key(key),
+            DesktopKey::CloseDrawer => {
+                self.drawer.close();
+                self.relayout();
+                json!({ "drawer": null })
             }
-        }
-
-        // Escape dismisses Timeline overlay
-        if matches!(lower.as_str(), "escape" | "esc") && self.drawer.is_open() {
-            self.drawer.close();
-            self.relayout();
-            return Ok(Some(json!({ "drawer": null })));
-        }
-
-        if !self.has_workspace_chrome() {
-            return Ok(None);
-        }
-
-        // Desktop shortcuts are on Super (also called Meta).
-        let key_part = lower.strip_prefix("super+").or_else(|| lower.strip_prefix("meta+"));
-        let Some(k) = key_part else {
-            return Ok(None);
-        };
-        match k {
-            "space" => {
+            DesktopKey::ToggleMenu => {
                 if self.palette.open {
                     self.palette.close();
                 } else {
                     self.open_palette();
                 }
                 self.frame_changed();
-                Ok(Some(json!({ "shortcut": "palette", "open": self.palette.open })))
+                json!({ "shortcut": "palette", "open": self.palette.open })
             }
-            "return" | "enter" => self.execute_palette_action(PaletteAction::SpawnTerminal).map(Some),
-            "tab" => self.execute_palette_action(PaletteAction::ToggleOverview).map(Some),
-            "-" | "minus" => {
-                self.set_overview(true);
-                Ok(Some(json!({ "shortcut": "overview", "overview": true })))
+            DesktopKey::Terminal => return self.execute_palette_action(PaletteAction::SpawnTerminal),
+            DesktopKey::ToggleOverview => return self.execute_palette_action(PaletteAction::ToggleOverview),
+            DesktopKey::Overview(on) => {
+                self.set_overview(on);
+                json!({ "shortcut": "overview", "overview": on })
             }
-            "=" | "equal" | "+" | "plus" | "0" => {
-                self.set_overview(false);
-                Ok(Some(json!({ "shortcut": "overview", "overview": false })))
-            }
-            "p" => self.execute_palette_action(PaletteAction::ToggleTimeline).map(Some),
-            "f" => self.execute_palette_action(PaletteAction::ToggleFullscreen).map(Some),
-            "r" => {
+            DesktopKey::Timeline => return self.execute_palette_action(PaletteAction::ToggleTimeline),
+            DesktopKey::Fullscreen => return self.execute_palette_action(PaletteAction::ToggleFullscreen),
+            DesktopKey::CycleWidth => {
                 self.resize_focused_width(0);
-                Ok(Some(json!({ "shortcut": "cycle-width" })))
+                json!({ "shortcut": "cycle-width" })
             }
-            "n" => self.execute_palette_action(PaletteAction::NewWorkspace).map(Some),
-            "w" | "q" => {
-                if let Some(wid) = self.focused {
-                    if let Ok(win) = self.window(wid) {
-                        win.surface.send_close();
-                    }
+            DesktopKey::NewRow => return self.execute_palette_action(PaletteAction::NewWorkspace),
+            DesktopKey::CloseWindow => {
+                if let Some(win) = self.focused.and_then(|id| self.window(id).ok()) {
+                    win.surface.send_close();
                 }
-                Ok(Some(json!({ "shortcut": "close" })))
+                json!({ "shortcut": "close" })
             }
-            "h" | "left" => {
-                self.cycle_focus(-1);
-                Ok(Some(json!({ "shortcut": "focus-prev", "focused": self.focused })))
+            DesktopKey::FocusInRow(delta) => {
+                self.cycle_focus(delta);
+                json!({ "shortcut": if delta < 0 { "focus-prev" } else { "focus-next" }, "focused": self.focused })
             }
-            "l" | "right" => {
-                self.cycle_focus(1);
-                Ok(Some(json!({ "shortcut": "focus-next", "focused": self.focused })))
+            DesktopKey::FocusRow(delta) => {
+                self.focus_adjacent_row(delta);
+                json!({ "shortcut": if delta < 0 { "row-up" } else { "row-down" }, "workspace": self.active_workspace })
             }
-            "j" | "down" => {
-                self.focus_adjacent_row(1);
-                Ok(Some(json!({ "shortcut": "row-down", "workspace": self.active_workspace })))
+            DesktopKey::SwapInRow(delta) => {
+                self.swap_focused_in_row(delta);
+                json!({ "shortcut": if delta < 0 { "swap-left" } else { "swap-right" } })
             }
-            "k" | "up" => {
-                self.focus_adjacent_row(-1);
-                Ok(Some(json!({ "shortcut": "row-up", "workspace": self.active_workspace })))
-            }
-            "shift+h" | "shift+left" => {
-                self.swap_focused_in_row(-1);
-                Ok(Some(json!({ "shortcut": "swap-left" })))
-            }
-            "shift+l" | "shift+right" => {
-                self.swap_focused_in_row(1);
-                Ok(Some(json!({ "shortcut": "swap-right" })))
-            }
-            "shift+j" | "shift+down" => {
-                let target = self.active_workspace + 1;
+            DesktopKey::MoveRowBy(delta) => {
+                let target = self.active_workspace.saturating_add_signed(delta).max(1);
                 self.move_focused_to_row(target);
-                Ok(Some(json!({ "shortcut": "move-row-down", "workspace": target })))
+                json!({ "shortcut": if delta < 0 { "move-row-up" } else { "move-row-down" }, "workspace": target })
             }
-            "shift+k" | "shift+up" => {
-                let target = self.active_workspace.saturating_sub(1).max(1);
-                self.move_focused_to_row(target);
-                Ok(Some(json!({ "shortcut": "move-row-up", "workspace": target })))
+            DesktopKey::ResizeWidth(delta) => {
+                self.resize_focused_width(delta);
+                json!({ "shortcut": if delta < 0 { "shrink-width" } else { "grow-width" } })
             }
-            "ctrl+h" | "ctrl+left" => {
-                self.resize_focused_width(-1);
-                Ok(Some(json!({ "shortcut": "shrink-width" })))
+            DesktopKey::GoToRow(row) => {
+                self.switch_workspace(row);
+                json!({ "shortcut": "workspace", "workspace": row })
             }
-            "ctrl+l" | "ctrl+right" => {
-                self.resize_focused_width(1);
-                Ok(Some(json!({ "shortcut": "grow-width" })))
+            DesktopKey::MoveToRow(row) => {
+                self.move_focused_to_row(row);
+                json!({ "shortcut": "move-to-row", "workspace": row })
             }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                let ws: u32 = k.parse().unwrap_or(1);
-                self.switch_workspace(ws);
-                Ok(Some(json!({ "shortcut": "workspace", "workspace": ws })))
-            }
-            s if s.starts_with("shift+") && s.len() == 7 => {
-                if let Ok(ws) = s[6..].parse::<u32>() {
-                    if (1..=9).contains(&ws) {
-                        self.move_focused_to_row(ws);
-                        return Ok(Some(json!({ "shortcut": "move-to-row", "workspace": ws })));
-                    }
-                }
-                Ok(None)
-            }
-            _ => Ok(None),
-        }
+        })
     }
 
-    pub(super) fn try_wm_raw_key(&mut self, code: u32, pressed: bool) -> crate::Result<Option<Value>> {
-        match code {
-            125 | 126 => {
-                self.mod_super = pressed;
-                return Ok(None);
-            }
-            56 | 100 => {
-                self.mod_alt = pressed;
-                return Ok(None);
-            }
-            42 | 54 => {
-                self.mod_shift = pressed;
-                return Ok(None);
-            }
-            29 | 97 => {
-                self.mod_ctrl = pressed;
-                return Ok(None);
-            }
-            _ => {}
-        }
-        if !pressed {
-            return Ok(if self.palette.open { Some(json!({ "palette": true })) } else { None });
-        }
-
-        if self.mod_alt && !self.mod_super && code == 15 {
-            return self.try_wm_key_combo(if self.mod_shift { "alt+shift+tab" } else { "alt+tab" });
-        }
-
-        // Intercept Super shortcuts
-        if self.has_workspace_chrome() && self.mod_super {
-            let mapped = if self.mod_shift {
-                match code {
-                    35 | 105 => Some("super+shift+left"),
-                    38 | 106 => Some("super+shift+right"),
-                    36 | 108 => Some("super+shift+down"),
-                    37 | 103 => Some("super+shift+up"),
-                    2 => Some("super+shift+1"),
-                    3 => Some("super+shift+2"),
-                    4 => Some("super+shift+3"),
-                    5 => Some("super+shift+4"),
-                    6 => Some("super+shift+5"),
-                    7 => Some("super+shift+6"),
-                    8 => Some("super+shift+7"),
-                    9 => Some("super+shift+8"),
-                    10 => Some("super+shift+9"),
-                    _ => None,
-                }
-            } else if self.mod_ctrl {
-                match code {
-                    35 | 105 => Some("super+ctrl+left"),
-                    38 | 106 => Some("super+ctrl+right"),
-                    _ => None,
-                }
-            } else {
-                match code {
-                    57 => Some("super+space"),
-                    28 => Some("super+return"),
-                    15 => Some("super+tab"),
-                    12 => Some("super+-"),
-                    13 => Some("super+="),
-                    11 => Some("super+0"),
-                    25 => Some("super+p"),
-                    33 => Some("super+f"),
-                    19 => Some("super+r"),
-                    49 => Some("super+n"),
-                    17 => Some("super+w"),
-                    16 => Some("super+q"),
-                    35 | 105 => Some("super+left"),
-                    38 | 106 => Some("super+right"),
-                    36 | 108 => Some("super+down"),
-                    37 | 103 => Some("super+up"),
-                    2 => Some("super+1"),
-                    3 => Some("super+2"),
-                    4 => Some("super+3"),
-                    5 => Some("super+4"),
-                    6 => Some("super+5"),
-                    7 => Some("super+6"),
-                    8 => Some("super+7"),
-                    9 => Some("super+8"),
-                    10 => Some("super+9"),
-                    _ => None,
-                }
-            };
-            if let Some(combo) = mapped {
-                return self.try_wm_key_combo(combo);
-            }
-        }
-
-        // Route raw evdev keys into Command Palette when open
-        if self.palette.open {
-            if self.mod_ctrl {
-                return match code {
-                    30 => self.try_wm_key_combo("ctrl+a"),
-                    14 => self.try_wm_key_combo("ctrl+backspace"),
-                    // Other Ctrl combos do nothing in the search box (and don't type a letter).
-                    _ => Ok(Some(json!({ "paletteQuery": self.palette.query }))),
+    fn run_menu_key(&mut self, key: MenuKey) -> crate::Result<Value> {
+        match key {
+            MenuKey::Close => self.palette.close(),
+            MenuKey::Confirm => {
+                let action = self.palette.confirm();
+                self.frame_changed();
+                return match action {
+                    Some(action) => self.execute_palette_action(action),
+                    None => Ok(json!({ "palette": false })),
                 };
             }
-            match code {
-                1 => return self.try_wm_key_combo("escape"),
-                28 => return self.try_wm_key_combo("enter"),
-                14 => return self.try_wm_key_combo("backspace"),
-                103 => return self.try_wm_key_combo("up"),
-                108 => return self.try_wm_key_combo("down"),
-                _ => {
-                    if let Some(ch) = evdev_to_ascii(code, self.mod_shift) {
-                        let mut s = [0u8; 4];
-                        self.palette.push_text(ch.encode_utf8(&mut s));
-                        self.frame_changed();
-                    }
-                    return Ok(Some(json!({ "paletteQuery": self.palette.query })));
-                }
-            }
+            MenuKey::Backspace => self.palette.backspace(),
+            MenuKey::Up => self.palette.move_selection(-1),
+            MenuKey::Down => self.palette.move_selection(1),
+            MenuKey::SelectAll => self.palette.select_all(),
+            MenuKey::DeleteWord => self.palette.delete_word(),
+            MenuKey::Text(c) => self.palette.push_text(c.encode_utf8(&mut [0; 4])),
+            MenuKey::Unused => {}
         }
-
-        if code == 1 && self.drawer.is_open() {
-            return self.try_wm_key_combo("escape");
-        }
-        Ok(None)
+        self.frame_changed();
+        Ok(json!({ "palette": self.palette.open, "paletteQuery": self.palette.query, "paletteSelected": self.palette.selected }))
     }
-}
-
-fn evdev_to_ascii(code: u32, shift: bool) -> Option<char> {
-    if code == 57 {
-        return Some(' ');
-    }
-    for (start, plain, shifted) in [
-        (2u32, "1234567890-=", "!@#$%^&*()_+"),
-        (16, "qwertyuiop[]", "QWERTYUIOP{}"),
-        (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
-        (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
-    ] {
-        if code >= start && (code - start) < plain.len() as u32 {
-            let idx = (code - start) as usize;
-            return (if shift { shifted } else { plain }).chars().nth(idx);
-        }
-    }
-    None
 }

@@ -1,6 +1,7 @@
 mod actions;
 mod scene;
 mod surface;
+pub(crate) mod shortcuts;
 mod toolbar;
 mod wayland;
 mod xwayland;
@@ -239,6 +240,8 @@ pub(crate) struct State {
     /// to catch up, so a screenshot after an action shows that action.
     pub(super) published_seq: u64,
     pub(super) waiters: Vec<Settle>,
+    /// Keys whose press the desktop kept, so their release is kept from the apps too.
+    pub(super) kept_keys: std::collections::HashSet<u32>,
     pub(super) key_scripts: std::collections::VecDeque<KeyScript>,
     pub(super) viewer: Option<Viewer>,
     pub(super) cursor: Option<Cursor>,
@@ -282,10 +285,6 @@ pub(crate) struct State {
     pub(super) fullscreen_window: Option<u64>,
     pub(super) palette: CommandPalette,
     pub(super) ui_text: TextCache,
-    pub(super) mod_super: bool,
-    pub(super) mod_alt: bool,
-    pub(super) mod_shift: bool,
-    pub(super) mod_ctrl: bool,
     pub(super) drawer: NativeDrawer,
     pub(super) span_log: crate::spanlog::SpanLog,
     pub(super) span_seq: u64,
@@ -387,6 +386,7 @@ impl State {
             frame_seq: 0,
             published_seq: 0,
             waiters: Vec::new(),
+            kept_keys: Default::default(),
             key_scripts: Default::default(),
             viewer,
             cursor: None,
@@ -417,10 +417,6 @@ impl State {
             fullscreen_window: None,
             palette: CommandPalette::default(),
             ui_text: TextCache::default(),
-            mod_super: false,
-            mod_alt: false,
-            mod_shift: false,
-            mod_ctrl: false,
             drawer: NativeDrawer::default(),
             span_log,
             span_seq: 1,
