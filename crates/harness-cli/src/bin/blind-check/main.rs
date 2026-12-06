@@ -2093,7 +2093,7 @@ fn main() {
             process::exit(2);
         }
         if tasks.is_empty() {
-            tasks.push("Exercise the software in `./app` strictly through its public surface (CLI `--help` & commands, public library imports/calls, or HTTP endpoints) as a first-time user running 3–6 realistic workflows: happy path, messy/corrupt/boundary inputs, state persistence, and invalid-argument handling.".into());
+            tasks.push("Exercise the software in `./app` strictly through its public surface (CLI `--help` & commands, public library imports/calls, or HTTP endpoints) by running 3–6 realistic workflows: happy path, messy/corrupt/boundary inputs, state persistence, and invalid-argument handling.".into());
             tasks.push("Report ONLY failures you ACTUALLY REPRODUCED by executing real commands against `./app` and observing broken output, data loss/corruption, crashes, or broken exit codes.".into());
         }
     }
@@ -2118,7 +2118,7 @@ fn main() {
         }
         let brief = build_surface_brief_md(&app_dst);
         format!(
-            "Act as a real, zero-context external user trying out the software in `./app` for the first time.\n1. Interact ONLY through the public surface.\n2. Run 3–6 focused commands covering normal usage, boundary inputs, and invalid arguments.\n3. Record only failures you ACTUALLY REPRODUCED with exact `reproCommand` and `observed` output.\n4. Work ONLY inside `./app` and this workspace.\n\n--- BEGIN SURFACE_BRIEF.md ---\n{brief}\n--- END SURFACE_BRIEF.md ---"
+            "Try out the software in `./app`.\n1. Interact ONLY through the public surface.\n2. Run 3–6 focused commands covering normal usage, boundary inputs, and invalid arguments.\n3. Record only failures you ACTUALLY REPRODUCED with exact `reproCommand` and `observed` output.\n4. Work ONLY inside `./app` and this workspace.\n\n--- BEGIN SURFACE_BRIEF.md ---\n{brief}\n--- END SURFACE_BRIEF.md ---"
         )
     } else {
         if act_via == ActVia::Shell {
@@ -2179,8 +2179,14 @@ fn main() {
     } else {
         r#"{"surface":"cli|library|package","workflowsTried":[{"goal":"...","command":"...","outcome":"pass|fail"}],"reproducedFailures":[{"title":"short user-visible failure","severity":"blocking|minor","reproCommand":"exact command run in ./app","observed":"exact observed output/exit code/corrupted data","expected":"what a real user expects"}]}"#
     };
+    // No persona. The actor starts knowing nothing, so it needs no telling that it is new here;
+    // told to play a "first-time user" it acts out what it imagines such a person could not
+    // do. What it is told is what is true: a whole desktop is its own computer, to use as it
+    // sees fit (find another app, install one).
+    let whole_desktop = mode == "surface" && !wm_url.is_empty() && url.is_empty() && files.is_empty() && cmd_path.is_empty();
+    let opening = if whole_desktop { "This is your computer. Go about the tasks below." } else { "Go about the tasks below." };
     let prompt = format!(
-        "You are a first-time user using this for its intended purpose.\n{surface_instructions}\n\nWork toward every goal below using ONLY the exposed surface, then end with a single valid JSON block with exact keys:\n```json\n{schema}\n```\n\nGoals:\n{task_block}"
+        "{opening}\n{surface_instructions}\n\nWhen you are done, end with a single valid JSON block with exact keys:\n```json\n{schema}\n```\n\nTasks:\n{task_block}"
     );
 
     if dry_run {
