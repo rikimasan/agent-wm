@@ -134,10 +134,10 @@ def main():
             rows.append({"id": wf["id"], "error": (r.stderr or raw)[-400:]})
             continue
         tb = d.get("tokenBreakdown", {})
-        # An actor that never reached its model (signed out, over its usage limit) did not
+        # An actor that got nothing from its model (signed out, over its usage limit) did not
         # attempt the task: that is a broken run, not a failed one.
-        if not tb.get("apiCalls"):
-            rows.append({"id": wf["id"], "error": "the actor made no model calls"})
+        if not tb.get("total"):
+            rows.append({"id": wf["id"], "error": "the actor used no model tokens"})
             continue
         ev = d.get("externalVerify") or d.get("verify") or {}
         rows.append({
