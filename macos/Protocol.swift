@@ -13,12 +13,14 @@ private let msgSceneJson: UInt8 = 1
 private let msgTexture: UInt8 = 2
 private let msgPatch: UInt8 = 4
 
-/// `Authorization` header line for agent-wm, from `AGENT_WM_TOKEN` (set by agent-harness when it
-/// launches the viewer). agent-wm rejects requests without it.
-private let authHeader: String = {
-    guard let token = ProcessInfo.processInfo.environment["AGENT_WM_TOKEN"], !token.isEmpty else { return "" }
-    return "Authorization: Bearer \(token)\r\n"
-}()
+/// The token agent-wm asks for: from `AGENT_WM_TOKEN` (set by agent-harness when it launches the
+/// viewer), or set by the app once it has started a desktop itself. Set before any connection.
+nonisolated(unsafe) var agentWmToken = ProcessInfo.processInfo.environment["AGENT_WM_TOKEN"] ?? ""
+
+/// `Authorization` header line for agent-wm, which rejects requests without it.
+private var authHeader: String {
+    agentWmToken.isEmpty ? "" : "Authorization: Bearer \(agentWmToken)\r\n"
+}
 
 /// One thing agent-wm sent: a texture's pixels, or the scene that places the textures sent so far.
 enum StreamEvent {

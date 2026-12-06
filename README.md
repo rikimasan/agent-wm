@@ -12,7 +12,7 @@ to see what happened when they did.
 | Component | What it is |
 |---|---|
 | `wm/` — **agent-wm** | A [Smithay](https://github.com/Smithay/smithay) Wayland compositor. Humans and agents drive the same windows: agents through an HTTP/JSON input API (`/act`: click, drag, scroll, type, keys) and screen capture (`/frame.png`), people through a viewer that forwards their real input. Runs headless in Docker today. |
-| `macos/`, `wm/src/bin/agent-wm-view.rs` — **viewers** | Thin windows onto an agent-wm screen for macOS (Swift/AppKit) and Linux (Wayland client). They draw nothing of their own and forward raw keyboard/pointer input, so the experience is the same on both. |
+| `macos/`, `wm/src/bin/agent-wm-view/` — **viewers** | Windows onto an agent-wm screen for macOS (Swift, Metal) and Linux (Wayland client, OpenGL ES). agent-wm sends the screen as layers; a viewer places them on the GPU, draws nothing of its own, and forwards raw keyboard/pointer input, so the experience is the same on both. `--snapshot out.png` writes what a viewer would show, for comparing with agent-wm's own screenshot. |
 | `agent-harness` | Starts and controls workspaces (`open`, `wm …`), and profiles agent sessions from Claude Code, Codex, pi and agy into flamecharts, token usage and a step-by-step "journey" (`profile`, `sessions`, `models`, `status`). |
 | `blind-check` | Puts a zero-context LLM actor (Codex, Claude Code or agy) in front of a real surface (a desktop task in agent-wm, a web page, a CLI) and records objective telemetry: actions, reasoning trace, tokens, errors, frames. No LLM grading. The actor runs in its own container with only its workspace and one credential, and reaches agent-wm only through `wm-act`. |
 | `data-probe` | Profiles whole CSV/TSV/JSON/NDJSON/SQLite files for schema drift, mixed types, late nulls and malformed rows. |
@@ -32,6 +32,11 @@ cargo install --path crates/harness-cli                   # agent-harness, blind
 cargo install --path wm --bin agent-wm-view               # Linux only: the native viewer (macOS builds its own on first use)
 docker build -t agent-harness:latest -f sandbox/Dockerfile .  # portable environment: agent-wm + agent runtimes; runs all Rust tests
 ```
+
+On macOS, `macos/build-app.sh` builds `target/Agent WM.app`. Opening it starts a desktop (on
+Docker, with `~/.agent-harness/desktop` as its workspace) and shows it; quitting leaves the
+desktop running, and the app's menu has "Stop Desktop and Quit". The build is signed for the
+Mac it was built on only.
 
 The harness never reads or writes your global agent config (`~/.claude`, `~/.codex`,
 `~/.gemini`, `~/.pi`). Agents in the workspace get their own homes under

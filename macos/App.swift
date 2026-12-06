@@ -178,12 +178,19 @@ final class KeyForwarder {
     }
 }
 
+/// What the app shows: a desktop already running somewhere, or one it starts itself.
+enum Target {
+    case running(host: String, port: UInt16)
+    case desktop(name: String)
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let title: String
-    private let stream: FrameStream
-    private let actions: ActionClient
+    private let target: Target
+    private var stream: FrameStream?
+    private var actions: ActionClient?
     private var window: NSWindow!
-    private var view: ScreenView!
+    private var view: ScreenView?
     private var keys: KeyForwarder?
     private var sized = false
     private let renderer: Renderer
@@ -193,47 +200,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let snapshotAfter: Double
     private var snapshotDue = false
 
-    init(host: String, port: UInt16, title: String, renderer: Renderer, snapshot: String?, snapshotAfter: Double) {
+    init(target: Target, title: String, renderer: Renderer, snapshot: String?, snapshotAfter: Double) {
         self.snapshotAfter = snapshotAfter
         self.title = title
+        self.target = target
         self.renderer = renderer
         self.snapshot = snapshot
-        stream = FrameStream(host: host, port: port)
-        actions = ActionClient(host: host, port: port)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
-        view = ScreenView(actions: actions, renderer: renderer)
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
-        window.title = "\(title) — connecting"
-        window.contentView = view
         window.delegate = self
         window.center()
         if snapshot == nil {
             window.makeKeyAndOrderFront(nil)
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        switch target {
+        case .running(let host, let port):
+            connect(host: host, port: port)
+        case .desktop(let name):
+            say("Starting your desktop…")
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let started = Desktop.start(name: name)
+                DispatchQueue.main.async {
+                    switch started {
+                    case .success(let at):
+                        agentWmToken = at.token
+                        self?.connect(host: "127.0.0.1", port: at.port)
+                    case .failure(let error):
+                        if self?.snapshot != nil {
+                            fputs("agent-wm-view: the desktop could not start: \(error.message)\n", stderr)
+                            exit(1)
+                        }
+                        self?.say("The desktop could not start.\n\n\(error.message)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Before there is a desktop to show: say what is happening, or what went wrong.
+    private func say(_ message: String) {
+        window.title = title
+        let label = NSTextField(wrappingLabelWithString: message)
+        label.alignment = .center
+        label.isSelectable = true
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let holder = NSView()
+        holder.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
+            label.widthAnchor.constraint(lessThanOrEqualTo: holder.widthAnchor, multiplier: 0.8),
+        ])
+        window.contentView = holder
+    }
+
+    private func connect(host: String, port: UInt16) {
+        let actions = ActionClient(host: host, port: port)
+        let stream = FrameStream(host: host, port: port)
+        let view = ScreenView(actions: actions, renderer: renderer)
+        (self.actions, self.stream, self.view) = (actions, stream, view)
+        window.title = "\(title) — connecting"
+        window.contentView = view
+        if snapshot == nil {
             window.makeFirstResponder(view)
             keys = KeyForwarder(actions: actions, window: window)
         }
-
         stream.onEvent = { [weak self] event in
             DispatchQueue.main.async { self?.take(event) }
         }
         stream.onConnectionChanged = { [weak self] connected in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.view.setConnected(connected)
+                self.view?.setConnected(connected)
                 self.window.title = connected ? self.title : "\(self.title) — disconnected, retrying"
             }
         }
         stream.start()
-        if snapshot == nil {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-        }
     }
 
     private func take(_ event: StreamEvent) {
@@ -269,18 +320,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.contentAspectRatio = NSSize(width: frame.width, height: frame.height)
             window.center()
         }
-        view.show(frame)
+        view?.show(frame)
     }
 
     /// Only Quit, with no shortcut: ⌘Q is Super+Q in agent-wm and is forwarded like every other key.
     private func installMenu() {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Quit \(title)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        if case .desktop = target {
+            // Quitting leaves the desktop running, as closing a window onto it should.
+            let stop = appMenu.addItem(withTitle: "Stop Desktop and Quit", action: #selector(stopDesktopAndQuit), keyEquivalent: "")
+            stop.target = self
+        }
         let appItem = NSMenuItem()
         appItem.submenu = appMenu
         let bar = NSMenu()
         bar.addItem(appItem)
         NSApp.mainMenu = bar
+    }
+
+    @objc private func stopDesktopAndQuit() {
+        keys?.releaseAll()
+        stream?.stop()
+        if case .desktop(let name) = target {
+            say("Stopping your desktop…")
+            DispatchQueue.global(qos: .userInitiated).async {
+                Desktop.stop(name: name)
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -289,7 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         keys?.releaseAll()
-        stream.stop()
+        stream?.stop()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -299,7 +367,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 enum AgentWmViewMain {
     static func main() {
         var host = "127.0.0.1"
-        var port: UInt16 = 8088
+        var port: UInt16?
+        var desktop = "default"
         var title = "Agent WM"
         var snapshot: String?
         var snapshotAfter = 0.0
@@ -314,6 +383,7 @@ enum AgentWmViewMain {
                 }
                 port = p
             case "--title": if let v = args.next() { title = v }
+            case "--desktop": if let v = args.next() { desktop = v }
             case "--snapshot": snapshot = args.next()
             case "--after":
                 guard let v = args.next(), let seconds = Double(v), seconds >= 0 else {
@@ -322,7 +392,7 @@ enum AgentWmViewMain {
                 }
                 snapshotAfter = seconds
             case "-h", "--help":
-                print("Usage: agent-wm-view [--host 127.0.0.1] [--port 8088] [--title \"Agent WM\"] [--snapshot out.png [--after seconds]]")
+                print("Usage: agent-wm-view [--host 127.0.0.1] [--port 8088 | --desktop default] [--title \"Agent WM\"] [--snapshot out.png [--after seconds]]")
                 exit(0)
             default:
                 fputs("Unknown option: \(flag)\n", stderr)
@@ -337,7 +407,9 @@ enum AgentWmViewMain {
             fputs("agent-wm-view: \(error)\n", stderr)
             exit(1)
         }
-        let delegate = AppDelegate(host: host, port: port, title: title, renderer: renderer, snapshot: snapshot, snapshotAfter: snapshotAfter)
+        // With a port: a window onto that agent-wm. Without one: start (or find) a desktop and show it.
+        let target = port.map { Target.running(host: host, port: $0) } ?? .desktop(name: desktop)
+        let delegate = AppDelegate(target: target, title: title, renderer: renderer, snapshot: snapshot, snapshotAfter: snapshotAfter)
         app.delegate = delegate
         app.run()
     }

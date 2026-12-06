@@ -24,7 +24,8 @@ use crate::{
 
 /// The macOS viewer's Swift sources, compiled into this binary so an installed `agent-harness`
 /// can build its viewer from any directory without a checkout of the repo.
-const MACOS_VIEWER_SOURCES: [(&str, &str); 4] = [
+const MACOS_VIEWER_SOURCES: [(&str, &str); 5] = [
+    ("Desktop.swift", include_str!("../../../macos/Desktop.swift")),
     ("KeyMap.swift", include_str!("../../../macos/KeyMap.swift")),
     ("Renderer.swift", include_str!("../../../macos/Renderer.swift")),
     ("Protocol.swift", include_str!("../../../macos/Protocol.swift")),
