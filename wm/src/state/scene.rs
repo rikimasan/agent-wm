@@ -85,6 +85,14 @@ impl State {
                 );
             }
         }
+        // X11 menus and tooltips place themselves, in the same coordinates the row layout gave
+        // their app's window.
+        for (menu, surface) in &self.x11_menus {
+            if self.pixels.contains_key(&surface.id()) && self.x11_menu_owner(menu) == Some(window.id) {
+                let at = menu.geometry().loc;
+                self.add_tree(surface, (at.x, at.y).into(), &mut layers);
+            }
+        }
         (layers, first_popup)
     }
 

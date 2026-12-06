@@ -265,6 +265,9 @@ pub(crate) struct State {
     pub(super) x11_waiting: Vec<smithay::xwayland::X11Surface>,
     /// Surfaces Xwayland has drawn on that no window owns yet.
     pub(super) x11_unowned: Vec<WlSurface>,
+    /// Menus, tooltips and other X11 windows that place themselves ("override-redirect"), each
+    /// with the surface it is drawn on. They are drawn where they ask, over their app's window.
+    pub(super) x11_menus: Vec<(smithay::xwayland::X11Surface, WlSurface)>,
     pub(super) fullscreen_window: Option<u64>,
     pub(super) palette: CommandPalette,
     pub(super) ui_text: TextCache,
@@ -398,6 +401,7 @@ impl State {
             x_display: None,
             x11_waiting: Vec::new(),
             x11_unowned: Vec::new(),
+            x11_menus: Vec::new(),
             fullscreen_window: None,
             palette: CommandPalette::default(),
             ui_text: TextCache::default(),

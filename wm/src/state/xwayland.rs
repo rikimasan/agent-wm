@@ -32,6 +32,7 @@ impl State {
         self.x_display = None;
         self.x11_waiting.clear();
         self.x11_unowned.clear();
+        self.x11_menus.clear();
         let before = self.windows.len();
         self.windows.retain(|window| !matches!(window.surface, WindowSurface::X11 { .. }));
         if self.windows.len() != before {
@@ -46,6 +47,15 @@ impl State {
 
     /// Notes a surface Xwayland drew on that no window owns yet, then pairs what can be paired.
     pub(super) fn x11_surface_seen(&mut self, surface: &WlSurface) {
+        if let Some(menu) = self.x11_menus.iter().find(|(_, drawn_on)| drawn_on == surface).map(|(menu, _)| menu.clone()) {
+            // A menu redrew: its app's window is what viewers watch for changes.
+            let owner = self.x11_menu_owner(&menu);
+            if let Some(window) = self.windows.iter_mut().find(|w| Some(w.id) == owner) {
+                window.surface_rev = window.surface_rev.saturating_add(1);
+            }
+            self.frame_changed();
+            return;
+        }
         let owned = self.windows.iter().any(|window| window.surface.wl_surface() == surface);
         if !owned && !self.x11_unowned.contains(surface) {
             self.x11_unowned.push(surface.clone());
@@ -82,6 +92,11 @@ impl State {
         if self.windows.iter().any(|known| known.surface.wl_surface() == &surface) {
             return;
         }
+        if window.is_override_redirect() {
+            self.x11_menus.push((window, surface));
+            self.frame_changed();
+            return;
+        }
         let pid = window.pid();
         let already_drawn = self.pixels.contains_key(&surface.id());
         let id = self.add_window(WindowSurface::X11 { window, surface }, pid);
@@ -98,8 +113,32 @@ impl State {
         }
     }
 
+    /// The app window a menu belongs to: the one it names, else one of the same program, else
+    /// the X11 window in use.
+    pub(super) fn x11_menu_owner(&self, menu: &X11Surface) -> Option<u64> {
+        let x11 = |pick: &dyn Fn(&X11Surface, u64) -> bool| {
+            self.windows.iter().find_map(|w| match &w.surface {
+                WindowSurface::X11 { window, .. } if pick(window, w.id) => Some(w.id),
+                _ => None,
+            })
+        };
+        let named = menu.is_transient_for();
+        x11(&|window, _| named == Some(window.window_id()))
+            .or_else(|| x11(&|window, id| self.focused == Some(id) && window.pid() == menu.pid()))
+            .or_else(|| x11(&|window, _| menu.pid().is_some() && window.pid() == menu.pid()))
+            .or_else(|| x11(&|_, id| self.focused == Some(id)))
+    }
+
     fn x11_window_gone(&mut self, window: &X11Surface) {
         self.x11_waiting.retain(|waiting| waiting != window);
+        if let Some(index) = self.x11_menus.iter().position(|(menu, _)| menu == window) {
+            let (_, surface) = self.x11_menus.remove(index);
+            if self.pixels.remove(&surface.id()).is_some() {
+                self.output.leave(&surface);
+            }
+            self.frame_changed();
+            return;
+        }
         let Some(index) = self.windows.iter().position(|known| known.surface.is_x11(window)) else {
             return;
         };
@@ -158,7 +197,10 @@ impl XwmHandler for State {
         self.pair_x11_windows();
     }
 
-    fn mapped_override_redirect_window(&mut self, _: XwmId, _: X11Surface) {}
+    fn mapped_override_redirect_window(&mut self, _: XwmId, window: X11Surface) {
+        self.x11_waiting.push(window);
+        self.pair_x11_windows();
+    }
 
     fn unmapped_window(&mut self, _: XwmId, window: X11Surface) {
         self.x11_window_gone(&window);
@@ -192,8 +234,12 @@ impl XwmHandler for State {
         let _ = window.configure(geometry);
     }
 
-    fn configure_notify(&mut self, _: XwmId, _: X11Surface, _: Rectangle<i32, Logical>, _: Option<u32>) {
+    fn configure_notify(&mut self, _: XwmId, window: X11Surface, _: Rectangle<i32, Logical>, _: Option<u32>) {
         self.pair_x11_windows();
+        // A menu that moved (a submenu sliding, a tooltip following the pointer).
+        if self.x11_menus.iter().any(|(menu, _)| menu == &window) {
+            self.frame_changed();
+        }
     }
 
     // Windows are placed by the row layout, not dragged or resized by their own title bars.
