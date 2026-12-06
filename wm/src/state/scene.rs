@@ -116,7 +116,7 @@ impl State {
                     focused_popups.push((window, layer, popup));
                 } else if window.meta.docked {
                     docked_layers.push((window, layer, popup));
-                } else if window.surface.parent().is_some() {
+                } else if window.surface.is_dialog() {
                     dialog_layers.push((window, layer, popup));
                 } else {
                     scene.push((window, layer, popup));
@@ -290,7 +290,7 @@ impl State {
     fn paint_overlays(&self, frame: &mut Frame) {
         let visible: Vec<u32> = self.visible_row_bands().into_iter().map(|b| b.workspace_id).collect();
         for window in self.windows.iter().filter(|w| {
-            w.surface.parent().is_some() && self.mapped(&w.surface) && !w.meta.docked
+            w.surface.is_dialog() && self.mapped(&w.surface) && !w.meta.docked
         }) {
             if let Some(tex) = self.surface_cache.get(&window.id) {
                 frame.blit_rgba_smooth(&tex.rgba, tex.width, tex.height, window.shown, Rect::full(self.size));

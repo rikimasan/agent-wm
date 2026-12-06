@@ -1,5 +1,6 @@
 mod actions;
 mod scene;
+mod surface;
 mod toolbar;
 mod wayland;
 
@@ -33,11 +34,11 @@ use smithay::{
     },
     utils::{Logical, Point, Size, Transform},
     wayland::{
-        compositor::{with_states, CompositorClientState, CompositorState},
+        compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
         shell::xdg::{
-            decoration::XdgDecorationState, ToplevelSurface, XdgShellState, XdgToplevelSurfaceData,
+            decoration::XdgDecorationState, XdgShellState,
         },
         shm::ShmState,
     },
@@ -76,7 +77,7 @@ impl ClientData for ClientState {}
 
 pub(super) struct Window {
     pub(super) id: u64,
-    pub(super) surface: ToplevelSurface,
+    pub(super) surface: surface::WindowSurface,
     /// The window's own geometry: its real size, and its position in its row's layout space.
     pub(super) rect: Rect,
     /// Where it appears on screen: `rect`, except in a row drawn smaller than its windows.
@@ -522,7 +523,7 @@ impl State {
         self.windows.iter().find(|w| w.surface.wl_surface() == &parent).map(|w| w.id)
     }
 
-    pub(super) fn mapped(&self, surface: &ToplevelSurface) -> bool {
+    pub(super) fn mapped(&self, surface: &surface::WindowSurface) -> bool {
         surface.alive() && self.pixels.contains_key(&surface.wl_surface().id())
     }
 
@@ -539,16 +540,7 @@ impl State {
             .iter()
             .filter(|window| self.mapped(&window.surface))
             .map(|window| {
-                let surface = window.surface.wl_surface();
-                let (title, app_id) = with_states(surface, |states| {
-                    let attributes = states
-                        .data_map
-                        .get::<XdgToplevelSurfaceData>()
-                        .unwrap()
-                        .lock()
-                        .unwrap();
-                    (attributes.title.clone(), attributes.app_id.clone())
-                });
+                let (title, app_id) = window.surface.title_and_app();
                 let Rect { x, y, width, height } = window.shown;
                 WindowInfo {
                     id: window.id,
@@ -565,7 +557,7 @@ impl State {
                     agent_id: window.meta.agent_id.clone(),
                     status: window.meta.status.clone(),
                     docked: window.meta.docked,
-                    floating: window.surface.parent().is_some(),
+                    floating: window.surface.is_dialog(),
                 }
             })
             .collect();

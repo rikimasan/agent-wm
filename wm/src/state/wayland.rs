@@ -50,6 +50,7 @@ use crate::{
     rows, rpc,
 };
 
+use super::surface::WindowSurface;
 use super::{add_points, ClientState, State, SurfacePixels, Window};
 
 impl CompositorHandler for State {
@@ -169,25 +170,17 @@ impl CompositorHandler for State {
             // other order left newly opened windows (e.g. an editor launched from the Menu)
             // off-screen while they had keyboard focus.
             if removed && previously_mapped {
-                top.reset_initial_configure_sent();
+                top.unmapped();
                 self.restore_focus();
                 self.relayout();
-            } else if !top.is_initial_configure_sent() {
-                if top.parent().is_some() {
-                    // Dialogs (Save As, confirmations) pick their natural size; they float.
-                    top.with_pending_state(|state| {
-                        state.size = None;
-                        state.bounds = None;
-                        state.states.unset(xdg_toplevel::State::Maximized);
-                    });
-                } else {
-                    self.size_before_first_frame(window_id, &top);
-                }
-                top.send_configure();
+            } else if top.awaits_first_size() {
+                // Dialogs (Save As, confirmations) pick their natural size; they float.
+                let place = if top.is_dialog() { None } else { self.first_place(window_id) };
+                top.send_first_size(place);
             }
             // A floating dialog that resized itself (GTK often commits a larger first buffer,
             // then its natural size) must be re-placed, or it keeps a stale, oversized frame.
-            if mapped && previously_mapped && top.parent().is_some() {
+            if mapped && previously_mapped && top.is_dialog() {
                 let rect = self.windows.iter().find(|w| w.id == window_id).map(|w| w.rect);
                 let size = self.natural_size(surface);
                 if let (Some(r), Some(sz)) = (rect, size) {
@@ -198,7 +191,7 @@ impl CompositorHandler for State {
             }
             // A window in a row that changes the least size it can be drawn at may need more room,
             // or free some (apps often state their minimum only after their first frame).
-            if mapped && previously_mapped && top.parent().is_none() {
+            if mapped && previously_mapped && !top.is_dialog() {
                 let min = self.min_size(surface);
                 let known = self.windows.iter_mut().find(|w| w.id == window_id).map(|w| std::mem::replace(&mut w.min_size, min));
                 if known.is_some_and(|known| known != min) {
@@ -335,6 +328,7 @@ impl XdgShellHandler for State {
         surface.with_pending_state(|pending| {
             pending.states.set(xdg_toplevel::State::Activated);
         });
+        let surface = WindowSurface::Xdg(surface);
         let id = self.next_window_id;
         self.next_window_id += 1;
         self.windows.push(Window {
@@ -420,7 +414,8 @@ impl XdgShellHandler for State {
         let wl = surface.wl_surface();
         let was_mapped = self.pixels.remove(&wl.id()).is_some();
         self.output.leave(wl);
-        self.windows.retain(|window| window.surface != surface);
+        let gone = WindowSurface::Xdg(surface.clone());
+        self.windows.retain(|window| window.surface != gone);
         if was_mapped {
             self.relayout();
         }
@@ -448,17 +443,14 @@ impl State {
     /// Records when a window stops filling the space it was given, or starts again differently.
     /// Compares what the window drew with the size it had acknowledged by then, so one that is
     /// still catching up with a new size is not counted.
-    fn note_size_mismatch(&mut self, window_id: u64, top: &ToplevelSurface) {
-        // A window given no size (a floating dialog) chooses its own.
-        let Some(given) = top.current_state().size else { return };
-        // A different size is already on its way to the window: what it drew at the old one
-        // says nothing about where it will end up.
-        if top.with_pending_state(|latest| latest.size) != Some(given) {
-            return;
-        }
+    fn note_size_mismatch(&mut self, window_id: u64, top: &WindowSurface) {
+        // A window given no size (a floating dialog) chooses its own. And while a different
+        // size is on its way to the window, what it drew at the old one says nothing about
+        // where it will end up.
+        let Some(given) = top.settled_size() else { return };
         let surface = top.wl_surface();
         let Some(drawn) = self.natural_size(surface) else { return };
-        let found = SizeMismatch::of((given.w, given.h), drawn, self.min_size(surface));
+        let found = SizeMismatch::of(given, drawn, self.min_size(surface));
         let Some(window) = self.windows.iter_mut().find(|w| w.id == window_id) else { return };
         if window.size_mismatch == found {
             return;
@@ -474,9 +466,7 @@ impl State {
             return;
         };
         window.size_mismatch_since.get_or_insert(now);
-        let title = with_states(surface, |states| {
-            states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().unwrap().lock().unwrap().title.clone()
-        });
+        let title = top.title_and_app().0;
         let detail = format!("{}: {}", title.unwrap_or_default(), found.describe());
         self.record_wm_span("wm:size-mismatch", &label, detail, now, 0, !found.hides_content());
     }
@@ -488,7 +478,8 @@ impl State {
         enable: bool,
         output: Option<wl_output::WlOutput>,
     ) {
-        let Some(window) = self.windows.iter().find(|window| window.surface == surface) else {
+        let shown = WindowSurface::Xdg(surface.clone());
+        let Some(window) = self.windows.iter().find(|window| window.surface == shown) else {
             return;
         };
         let enable = enable && !self.is_tiled();

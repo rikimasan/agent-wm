@@ -1,10 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
-use smithay::reexports::{
-    wayland_protocols::xdg::shell::server::xdg_toplevel,
-    wayland_server::Resource,
-};
+use smithay::reexports::wayland_server::Resource;
 
 use crate::{
     drawer::DrawerTab,
@@ -16,7 +13,6 @@ use crate::{
     palette::PaletteAction,
 };
 
-use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use super::{PendingSpawn, State, Window};
 
@@ -37,40 +33,6 @@ impl Placement {
     fn at(rect: Rect, alone: bool) -> Self {
         Self { rect, alone, shown: rect }
     }
-}
-
-/// xdg_wm_base version that introduced the tiled states.
-const TILED_STATES_SINCE: u32 = 2;
-const TILED_EDGES: [xdg_toplevel::State; 4] = [
-    xdg_toplevel::State::TiledLeft,
-    xdg_toplevel::State::TiledRight,
-    xdg_toplevel::State::TiledTop,
-    xdg_toplevel::State::TiledBottom,
-];
-
-/// Queues the size of a window's place in a row (sent with the next configure).
-fn fix_size(surface: &ToplevelSurface, rect: Rect, alone: bool) {
-    let knows_tiled = surface.version() >= TILED_STATES_SINCE;
-    surface.with_pending_state(|state| {
-        let size = (rect.width, rect.height).into();
-        state.size = Some(size);
-        state.bounds = Some(size);
-        // The compositor chose this size, so the window is tiled on every side. Without that an
-        // app may treat the size as a suggestion: GTK returns to the size it prefers when it
-        // leaves the maximized state, and draws wider than its column.
-        for edge in TILED_EDGES {
-            state.states.set(edge);
-        }
-        // Apps on a protocol version older than the tiled states (GTK 3) are never sent them;
-        // "maximized" is the one state that tells those the size is fixed.
-        if alone || !knows_tiled {
-            state.states.set(xdg_toplevel::State::Maximized);
-        } else {
-            state.states.unset(xdg_toplevel::State::Maximized);
-            state.states.unset(xdg_toplevel::State::Fullscreen);
-            state.fullscreen_output = None;
-        }
-    });
 }
 
 /// Which way a key combination steps through the windows, if it is Alt+Tab or Alt+Shift+Tab.
@@ -296,7 +258,7 @@ impl State {
                     .iter()
                     .filter(|w| {
                         !w.meta.docked
-                            && w.surface.parent().is_none()
+                            && !w.surface.is_dialog()
                             && w.workspace == band.workspace_id
                             && present(w)
                     })
@@ -358,7 +320,7 @@ impl State {
             let dialogs: Vec<(u64, Option<u64>, (i32, i32))> = self
                 .windows
                 .iter()
-                .filter(|w| !w.meta.docked && w.surface.parent().is_some() && present(w))
+                .filter(|w| !w.meta.docked && w.surface.is_dialog() && present(w))
                 .map(|w| {
                     let natural = self.natural_size(w.surface.wl_surface()).unwrap_or((640, 420));
                     (w.id, self.dialog_parent(w.id), natural)
@@ -404,7 +366,7 @@ impl State {
         let naturals: std::collections::HashMap<u64, (i32, i32)> = self
             .windows
             .iter()
-            .filter(|w| w.surface.parent().is_some())
+            .filter(|w| w.surface.is_dialog())
             .filter_map(|w| self.natural_size(w.surface.wl_surface()).map(|n| (w.id, n)))
             .collect();
         for window in &mut self.windows {
@@ -424,31 +386,21 @@ impl State {
             if resized {
                 window.surface_rev = window.surface_rev.saturating_add(1);
             }
-            if window.surface.parent().is_some() {
+            if window.surface.is_dialog() {
                 // Floating dialog: only shrink it if it doesn't fit; never force a tile size.
                 let too_big = naturals.get(&window.id).is_some_and(|(w, h)| *w > rect.width || *h > rect.height);
-                window.surface.with_pending_state(|state| {
-                    state.size = too_big.then(|| (rect.width, rect.height).into());
-                    state.states.unset(xdg_toplevel::State::Maximized);
-                    for edge in TILED_EDGES {
-                        state.states.unset(edge);
-                    }
-                });
-                window.surface.send_pending_configure();
+                window.surface.place_floating(rect, too_big);
                 continue;
             }
-            fix_size(&window.surface, rect, is_max);
-            window.surface.send_pending_configure();
+            window.surface.place_tiled(rect, is_max);
         }
         self.frame_changed();
     }
 
-    /// Gives a window that is about to appear the size its place in the layout will have, so its
-    /// first frame is already the right size.
-    pub(super) fn size_before_first_frame(&self, window_id: u64, surface: &ToplevelSurface) {
-        if let Some(placed) = self.plan_layout(Some(window_id)).0.get(&window_id) {
-            fix_size(surface, placed.rect, placed.alone);
-        }
+    /// The place a window that is about to appear will have in its row, so its first frame is
+    /// already the right size.
+    pub(super) fn first_place(&self, window_id: u64) -> Option<(Rect, bool)> {
+        self.plan_layout(Some(window_id)).0.get(&window_id).map(|placed| (placed.rect, placed.alone))
     }
 
     pub(super) fn spawn_terminal_in(&mut self, workspace: u32, extra_cmd: Option<&str>) -> crate::Result<u32> {

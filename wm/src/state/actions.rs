@@ -9,7 +9,6 @@ use smithay::{
     backend::input::KeyState,
     desktop::{PopupGrab, PopupUngrabStrategy},
     reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::protocol::wl_surface::WlSurface,
     },
     utils::SERIAL_COUNTER,
@@ -120,14 +119,7 @@ impl State {
             .iter()
             .filter(|window| self.mapped(&window.surface))
         {
-            window.surface.with_pending_state(|state| {
-                if self.focused == Some(window.id) {
-                    state.states.set(xdg_toplevel::State::Activated);
-                } else {
-                    state.states.unset(xdg_toplevel::State::Activated);
-                }
-            });
-            window.surface.send_pending_configure();
+            window.surface.set_activated(self.focused == Some(window.id));
         }
         self.keyboard.clone().set_focus(
             self,
@@ -207,13 +199,7 @@ impl State {
             window.rect.height = height as i32;
             window.surface_rev = window.surface_rev.saturating_add(1);
         }
-        window.surface.with_pending_state(|state| {
-            state.size = Some((width as i32, height as i32).into());
-            state.fullscreen_output = None;
-            state.states.unset(xdg_toplevel::State::Maximized);
-            state.states.unset(xdg_toplevel::State::Fullscreen);
-        });
-        window.surface.send_configure();
+        window.surface.resize_to(width as i32, height as i32);
         self.frame_changed();
         Ok(())
     }
