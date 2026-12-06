@@ -190,7 +190,10 @@ def print_summary(rows):
         sec = f"{statistics.median(secs):.0f} ({min(secs)}-{max(secs)})"
         tok = f"{statistics.median(toks):.0f}k ({min(toks)}-{max(toks)}k)"
         print(f"{wid:17} {passed:>5} {sec:>15} {tok:>22} {sum(x['zooms'] for x in ok):>6}")
-        for detail in sorted({m["detail"] for x in ok for m in x.get("sizeMismatches", []) if m["hidesContent"]}):
+        # Only windows left cut off: one that fit again (it has lastedMs) was an app drawing
+        # a frame late. Those stay in the saved results.
+        for detail in sorted({m["detail"] for x in ok for m in x.get("sizeMismatches", [])
+                              if m["hidesContent"] and "lastedMs" not in m}):
             print(f"{'':17} window cut off: {detail}")
 
 

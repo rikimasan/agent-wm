@@ -348,6 +348,7 @@ impl XdgShellHandler for State {
             workspace,
             width_fraction: 0.0,
             size_mismatch: None,
+            size_mismatch_since: None,
             min_size: (0, 0),
         });
     }
@@ -463,13 +464,21 @@ impl State {
             return;
         }
         window.size_mismatch = found;
-        let Some(found) = found else { return };
+        let now = harness_core::now_ms();
         let label = window.meta.label.clone().unwrap_or_else(|| format!("win-{window_id}"));
+        let Some(found) = found else {
+            // It fits again. Saying so, and after how long, tells a frame drawn late (an app
+            // catching up with a new size) from a window left cut off.
+            let since = window.size_mismatch_since.take().unwrap_or(now);
+            self.record_wm_span("wm:size-mismatch-end", &label, String::new(), since, now.saturating_sub(since), true);
+            return;
+        };
+        window.size_mismatch_since.get_or_insert(now);
         let title = with_states(surface, |states| {
             states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().unwrap().lock().unwrap().title.clone()
         });
         let detail = format!("{}: {}", title.unwrap_or_default(), found.describe());
-        self.record_wm_span("wm:size-mismatch", &label, detail, harness_core::now_ms(), 0, !found.hides_content());
+        self.record_wm_span("wm:size-mismatch", &label, detail, now, 0, !found.hides_content());
     }
 
     fn set_mode(

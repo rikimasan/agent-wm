@@ -1818,6 +1818,36 @@ fn parse_headless_output(runtime: &str, stdout: &str) -> (String, String, TokenU
     (text, session_id, tokens, tool_calls, failed_cmds, reasoning)
 }
 
+/// The windows the compositor saw drawn at a size other than the one they were given, each
+/// with how long it lasted when the compositor also saw it end.
+fn size_mismatches(spans: &[AppSpan]) -> Vec<Value> {
+    let mut found: Vec<(Value, Option<u64>, u64)> = Vec::new();
+    let mut ordered: Vec<&AppSpan> = spans.iter().filter(|s| s.category.starts_with("wm:size-mismatch")).collect();
+    ordered.sort_by_key(|s| s.end_ms);
+    for span in ordered {
+        if span.category == "wm:size-mismatch" {
+            let entry = json!({ "window": span.name, "detail": span.detail, "hidesContent": !span.ok });
+            found.push((entry, None, span.start_ms));
+        } else {
+            // The end closes every mismatch of that window still open.
+            for (entry, lasted, start) in found.iter_mut() {
+                if lasted.is_none() && entry["window"] == json!(span.name) {
+                    *lasted = Some(span.end_ms.saturating_sub(*start));
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(mut entry, lasted, _)| {
+            if let Some(ms) = lasted {
+                entry["lastedMs"] = json!(ms);
+            }
+            entry
+        })
+        .collect()
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.first().map(String::as_str) == Some("wm-act") {
@@ -2510,11 +2540,9 @@ fn main() {
                     "actionLog": action_log,
                     // Windows the compositor saw drawn at a size other than the one they were
                     // given: what a layout fault looks like from the app's side.
-                    "sizeMismatches": surface_spans
-                        .iter()
-                        .filter(|s| s.category == "wm:size-mismatch")
-                        .map(|s| json!({ "window": s.name, "detail": s.detail, "hidesContent": !s.ok }))
-                        .collect::<Vec<_>>(),
+                    // `lastedMs` is how long until the window fit again, absent if it never did:
+                    // a few milliseconds is an app drawing one frame late, not a layout fault.
+                    "sizeMismatches": size_mismatches(&surface_spans),
                 }),
             );
         }
@@ -2576,6 +2604,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mismatch_span(category: &str, window: &str, start_ms: u64, end_ms: u64, ok: bool) -> AppSpan {
+        serde_json::from_value(json!({
+            "id": "s", "source": "agent-wm", "kind": "wm", "category": category, "name": window,
+            "detail": "drew 1280x720 in the 706x848 it was given",
+            "startMs": start_ms, "endMs": end_ms, "durMs": end_ms - start_ms, "ok": ok,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_size_mismatch_that_ended_says_how_long_it_lasted() {
+        let spans = [
+            // win-2 drew one frame late and fit 17 ms later; win-3 never fit.
+            mismatch_span("wm:size-mismatch", "win-2", 1000, 1000, false),
+            mismatch_span("wm:size-mismatch", "win-3", 1005, 1005, false),
+            mismatch_span("wm:size-mismatch-end", "win-2", 1000, 1017, true),
+        ];
+        let found = size_mismatches(&spans);
+        assert_eq!(found.len(), 2);
+        assert_eq!((&found[0]["window"], &found[0]["lastedMs"], &found[0]["hidesContent"]), (&json!("win-2"), &json!(17), &json!(true)));
+        assert_eq!(found[1]["window"], json!("win-3"));
+        assert!(found[1].get("lastedMs").is_none());
+    }
 
     #[test]
     fn a_reply_says_whether_the_screen_changed_and_came_to_rest() {

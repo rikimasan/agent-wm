@@ -90,6 +90,8 @@ pub(super) struct Window {
     pub(super) width_fraction: f32,
     /// The mismatch last recorded for this window, so each is recorded once and not per frame.
     pub(super) size_mismatch: Option<SizeMismatch>,
+    /// When the window stopped fitting what it was given, while it still does not.
+    pub(super) size_mismatch_since: Option<u64>,
     /// The minimum size the layout last saw this window declare.
     pub(super) min_size: (i32, i32),
 }
