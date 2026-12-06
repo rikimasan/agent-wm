@@ -48,27 +48,22 @@ mod tests {
     }
 }
 
-pub(crate) struct EmptyStateButtons {
-    pub launcher: Rect,
-    pub terminal: Rect,
-}
-
-pub(crate) fn empty_state_buttons(area: Rect) -> EmptyStateButtons {
-    let cx = area.x + area.width / 2;
-    let cy = area.y + area.height / 2 + 24;
-    EmptyStateButtons {
-        launcher: Rect {
-            x: cx - 154,
-            y: cy,
-            width: 146,
-            height: 36,
-        },
-        terminal: Rect {
-            x: cx + 8,
-            y: cy,
-            width: 146,
-            height: 36,
-        },
+/// The default wallpaper: a small guide to the desktop's shortcuts, in the corner where a row
+/// with a window or two leaves it in view. It is a picture, not a control.
+fn paint_wallpaper(frame: &mut Frame, text: &mut TextCache) {
+    const SIZE: f32 = 12.5;
+    const LINE: i32 = 23;
+    const MARGIN: i32 = 36;
+    let guide = &crate::state::shortcuts::GUIDE;
+    let keys_width = guide.iter().map(|(keys, _)| text.measure_bold(keys, SIZE)).max().unwrap_or(0);
+    let does_width = guide.iter().map(|(_, does)| text.measure(does, SIZE, false)).max().unwrap_or(0);
+    let width = keys_width + 20 + does_width;
+    let x = frame.width as i32 - MARGIN - width;
+    let mut y = frame.height as i32 - MARGIN - LINE * guide.len() as i32;
+    for (keys, does) in guide {
+        text.draw_bold(frame, x, y, keys, SIZE, keys_width, TEXT_MUTED);
+        text.draw(frame, x + keys_width + 20, y, does, SIZE, false, does_width, TEXT_MUTED);
+        y += LINE;
     }
 }
 
@@ -177,6 +172,9 @@ pub(crate) fn paint_rows_base(
     let mut focused_title: Option<&str> = None;
     // In the overview a row is drawn smaller than it is.
     let overview = bands.iter().any(|band| band.scale < 1.0);
+    if has_chrome && !overview {
+        paint_wallpaper(&mut frame, text);
+    }
 
     for band in bands {
         let row_wins: Vec<&WindowInfo> = windows
@@ -193,61 +191,6 @@ pub(crate) fn paint_rows_base(
                 let cx = band.content.x + (band.content.width - hw) / 2;
                 let cy = band.content.y + (band.content.height / 2) - 8;
                 text.draw(&mut frame, cx, cy, &hint, 12.5, false, band.content.width - 24, TEXT_MUTED);
-            } else {
-                let heading = if band.name.is_empty()
-                    || band.name == format!("Workspace {}", band.workspace_id)
-                {
-                    format!("Row {}", band.workspace_id)
-                } else {
-                    band.name.clone()
-                };
-                let sub = "Super+Space Menu   ·   Super+Enter Terminal   ·   Super+- Overview";
-                let cx = band.content.x + band.content.width / 2;
-                let cy = band.content.y + band.content.height / 2 - 44;
-
-                let hw = text.measure_bold(&heading, 21.0);
-                text.draw_bold(&mut frame, cx - hw / 2, cy, &heading, 21.0, band.content.width - 40, TEXT_PRI);
-
-                let sw = text.measure(sub, 13.0, false);
-                text.draw(
-                    &mut frame,
-                    cx - sw / 2,
-                    cy + 34,
-                    sub,
-                    13.0,
-                    false,
-                    band.content.width - 40,
-                    TEXT_SEC,
-                );
-
-                let btns = empty_state_buttons(band.content);
-                draw_rounded_card(&mut frame, btns.launcher, 8, PILL_ACTIVE_BG, FOCUS_HUMAN);
-                let l1 = "Open Menu";
-                let l1w = text.measure(l1, 13.5, false);
-                text.draw(
-                    &mut frame,
-                    btns.launcher.x + (btns.launcher.width - l1w) / 2,
-                    btns.launcher.y + 10,
-                    l1,
-                    13.5,
-                    false,
-                    btns.launcher.width - 12,
-                    TEXT_PRI,
-                );
-
-                draw_rounded_card(&mut frame, btns.terminal, 8, PILL_BG, PILL_BORDER);
-                let l2 = "New Terminal";
-                let l2w = text.measure(l2, 13.5, false);
-                text.draw(
-                    &mut frame,
-                    btns.terminal.x + (btns.terminal.width - l2w) / 2,
-                    btns.terminal.y + 10,
-                    l2,
-                    13.5,
-                    false,
-                    btns.terminal.width - 12,
-                    TEXT_PRI,
-                );
             }
             continue;
         }

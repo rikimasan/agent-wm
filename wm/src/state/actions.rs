@@ -641,17 +641,6 @@ impl State {
                     }
                     return Ok(Some(json!({ "focusedRow": band.workspace_id, "overview": false, "window": clicked })));
                 }
-                if band.window_count == 0 {
-                    let btns = crate::rows::empty_state_buttons(band.content);
-                    if btns.launcher.contains(x, y) {
-                        self.open_palette();
-                        self.frame_changed();
-                        return Ok(Some(json!({ "palette": true })));
-                    }
-                    if btns.terminal.contains(x, y) {
-                        return self.execute_palette_action(crate::palette::PaletteAction::SpawnTerminal).map(Some);
-                    }
-                }
             }
         }
         Ok(None)

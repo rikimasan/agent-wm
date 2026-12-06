@@ -98,6 +98,21 @@ fn menu_key(mods: &ModifiersState, key: Keysym, typed: Keysym) -> MenuKey {
     }
 }
 
+/// The shortcuts worth knowing first, as the default wallpaper lists them: the keys, and what
+/// they do. A test below holds each line to what the keys really do.
+pub(crate) const GUIDE: [(&str, &str); 10] = [
+    ("Super + Space", "Menu"),
+    ("Super + Enter", "Terminal"),
+    ("Super + Tab", "Overview"),
+    ("Super + 1 … 9", "Go to a row"),
+    ("Super + Arrows", "Move between windows and rows"),
+    ("Super + Shift + Arrows", "Move the window"),
+    ("Super + Shift + 1 … 9", "Send the window to a row"),
+    ("Super + F", "Fullscreen"),
+    ("Super + W", "Close the window"),
+    ("Alt + Tab", "Switch window"),
+];
+
 fn super_key(mods: &ModifiersState, key: Keysym) -> Option<DesktopKey> {
     use DesktopKey::*;
     let row = digit(key).filter(|n| *n >= 1);
@@ -183,6 +198,28 @@ mod tests {
         assert_eq!(s(false, false, Keysym::_0), Some(DesktopKey::Overview(false)));
         assert_eq!(s(false, true, Keysym::equal), Some(DesktopKey::Overview(false)));
         assert_eq!(s(false, false, Keysym::z), None);
+    }
+
+    #[test]
+    fn the_guide_says_what_the_keys_do() {
+        let sup = |shift, k| key(ROWS, mods(true, false, false, shift), k);
+        // One line of the guide each, in its order.
+        let does = [
+            sup(false, Keysym::space) == Some(DesktopKey::ToggleMenu),
+            sup(false, Keysym::Return) == Some(DesktopKey::Terminal),
+            sup(false, Keysym::Tab) == Some(DesktopKey::ToggleOverview),
+            sup(false, Keysym::_1) == Some(DesktopKey::GoToRow(1)) && sup(false, Keysym::_9) == Some(DesktopKey::GoToRow(9)),
+            sup(false, Keysym::Right) == Some(DesktopKey::FocusInRow(1)) && sup(false, Keysym::Down) == Some(DesktopKey::FocusRow(1)),
+            sup(true, Keysym::Right) == Some(DesktopKey::SwapInRow(1)) && sup(true, Keysym::Down) == Some(DesktopKey::MoveRowBy(1)),
+            sup(true, Keysym::_1) == Some(DesktopKey::MoveToRow(1)) && sup(true, Keysym::_9) == Some(DesktopKey::MoveToRow(9)),
+            sup(false, Keysym::f) == Some(DesktopKey::Fullscreen),
+            sup(false, Keysym::w) == Some(DesktopKey::CloseWindow),
+            key(ROWS, mods(false, true, false, false), Keysym::Tab) == Some(DesktopKey::CycleWindows(1)),
+        ];
+        assert_eq!(does.len(), GUIDE.len());
+        for (line, holds) in GUIDE.iter().zip(does) {
+            assert!(holds, "the guide's line for {} is wrong", line.0);
+        }
     }
 
     #[test]
