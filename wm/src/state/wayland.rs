@@ -51,6 +51,8 @@ use crate::{
 };
 
 use super::surface::WindowSurface;
+use super::HeldClipboard;
+use smithay::wayland::selection::SelectionSource;
 use super::{add_points, ClientState, State, SurfacePixels, Window};
 
 impl CompositorHandler for State {
@@ -543,23 +545,29 @@ impl SeatHandler for State {
 }
 
 impl SelectionHandler for State {
-    type SelectionUserData = Arc<str>;
+    type SelectionUserData = HeldClipboard;
 
-    fn send_selection(
-        &mut self,
-        _: SelectionTarget,
-        _: String,
-        fd: OwnedFd,
-        _: Seat<Self>,
-        text: &Arc<str>,
-    ) {
-        let text = text.clone();
-        let _ = thread::Builder::new()
-            .name("agent-wm-clipboard".into())
-            .spawn(move || {
-                let _ = write_selection(File::from(fd), text.as_bytes());
-            });
+    /// A Wayland app copied something: X11 apps are told it is there to paste.
+    fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _: Seat<Self>) {
+        self.x11_offer_selection(target, source.map(|source| source.mime_types()));
     }
+
+    /// A Wayland app pastes what the desktop holds.
+    fn send_selection(&mut self, target: SelectionTarget, mime_type: String, fd: OwnedFd, _: Seat<Self>, held: &HeldClipboard) {
+        match held {
+            HeldClipboard::Text(text) => send_text(text.clone(), fd),
+            HeldClipboard::X11 => self.x11_fetch_selection(target, mime_type, fd),
+        }
+    }
+}
+
+/// Writes held text to whoever is pasting, off the main thread: the reader sets the pace.
+pub(super) fn send_text(text: Arc<str>, fd: OwnedFd) {
+    let _ = thread::Builder::new()
+        .name("agent-wm-clipboard".into())
+        .spawn(move || {
+            let _ = write_selection(File::from(fd), text.as_bytes());
+        });
 }
 
 fn write_selection(mut file: File, mut bytes: &[u8]) -> io::Result<()> {

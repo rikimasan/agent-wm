@@ -132,6 +132,15 @@ impl XwmHandler for Runtime {
     fn send_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
         self.state.send_selection(xwm, selection, mime_type, fd);
     }
+    fn allow_selection_access(&mut self, xwm: XwmId, selection: SelectionTarget) -> bool {
+        self.state.allow_selection_access(xwm, selection)
+    }
+    fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        self.state.new_selection(xwm, selection, mime_types);
+    }
+    fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
+        self.state.cleared_selection(xwm, selection);
+    }
     fn disconnected(&mut self, xwm: XwmId) {
         self.state.disconnected(xwm);
     }

@@ -242,6 +242,7 @@ fn run(options: Options) -> Result<()> {
         display,
     };
     runtime.state.refresh_viewer()?;
+    runtime.state.loop_handle = Some(handle.clone());
     xwayland::start(&handle, &runtime.display.handle());
 
     let mut stdout = io::stdout().lock();

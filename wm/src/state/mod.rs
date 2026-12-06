@@ -69,6 +69,15 @@ pub(super) const CLIPBOARD_MIMES: [&str; 5] = [
     "STRING",
 ];
 
+/// What the clipboard holds when no Wayland app owns it.
+#[derive(Clone)]
+pub(crate) enum HeldClipboard {
+    /// Text put there through the control socket.
+    Text(std::sync::Arc<str>),
+    /// Whatever an X11 app copied; fetched from it when pasted.
+    X11,
+}
+
 #[derive(Default)]
 pub(crate) struct ClientState {
     pub(super) compositor: CompositorClientState,
@@ -268,6 +277,8 @@ pub(crate) struct State {
     /// Menus, tooltips and other X11 windows that place themselves ("override-redirect"), each
     /// with the surface it is drawn on. They are drawn where they ask, over their app's window.
     pub(super) x11_menus: Vec<(smithay::xwayland::X11Surface, WlSurface)>,
+    /// The event loop, which carries clipboard transfers to and from X11 apps.
+    pub(crate) loop_handle: Option<smithay::reexports::calloop::LoopHandle<'static, crate::Runtime>>,
     pub(super) fullscreen_window: Option<u64>,
     pub(super) palette: CommandPalette,
     pub(super) ui_text: TextCache,
@@ -402,6 +413,7 @@ impl State {
             x11_waiting: Vec::new(),
             x11_unowned: Vec::new(),
             x11_menus: Vec::new(),
+            loop_handle: None,
             fullscreen_window: None,
             palette: CommandPalette::default(),
             ui_text: TextCache::default(),

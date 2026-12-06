@@ -8,7 +8,13 @@ use smithay::{
     reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
     utils::{Logical, Rectangle},
     wayland::{
-        selection::SelectionTarget,
+        selection::{
+            data_device::{
+                clear_data_device_selection, current_data_device_selection_userdata,
+                request_data_device_client_selection, set_data_device_selection,
+            },
+            SelectionTarget,
+        },
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
@@ -17,7 +23,7 @@ use smithay::{
     },
 };
 
-use super::{surface::WindowSurface, State};
+use super::{surface::WindowSurface, wayland::send_text, HeldClipboard, State};
 
 impl State {
     /// Xwayland is up on X display `display`: apps started from now on can reach it.
@@ -151,6 +157,20 @@ impl State {
         self.restore_focus();
     }
 
+    /// Tells X11 apps what is on the clipboard to paste (`None`: nothing any more).
+    pub(super) fn x11_offer_selection(&mut self, target: SelectionTarget, mime_types: Option<Vec<String>>) {
+        if let Some(wm) = self.xwm.as_mut() {
+            let _ = wm.new_selection(target, mime_types);
+        }
+    }
+
+    /// Asks the X11 app that copied something to write it to `fd`.
+    pub(super) fn x11_fetch_selection(&mut self, target: SelectionTarget, mime_type: String, fd: OwnedFd) {
+        if let (Some(wm), Some(handle)) = (self.xwm.as_mut(), self.loop_handle.clone()) {
+            let _ = wm.send_selection(target, mime_type, fd, handle);
+        }
+    }
+
     /// X11 keeps its own idea of which window has the keyboard, apart from the Wayland one.
     pub(super) fn focus_x11(&mut self, id: Option<u64>) {
         let Some(WindowSurface::X11 { window, .. }) =
@@ -246,7 +266,43 @@ impl XwmHandler for State {
     fn resize_request(&mut self, _: XwmId, _: X11Surface, _: u32, _: ResizeEdge) {}
     fn move_request(&mut self, _: XwmId, _: X11Surface, _: u32) {}
 
-    fn send_selection(&mut self, _: XwmId, _: SelectionTarget, _: String, _: OwnedFd) {}
+    // The clipboard is shared with X11 apps. The X11 "primary" selection (paste what is
+    // highlighted with the middle button) has no counterpart on this desktop.
+    fn allow_selection_access(&mut self, _: XwmId, target: SelectionTarget) -> bool {
+        target == SelectionTarget::Clipboard
+    }
+
+    /// An X11 app pastes.
+    fn send_selection(&mut self, _: XwmId, target: SelectionTarget, mime_type: String, fd: OwnedFd) {
+        if target != SelectionTarget::Clipboard {
+            return;
+        }
+        let held = current_data_device_selection_userdata(&self.seat).map(|held| held.clone());
+        match held {
+            Some(HeldClipboard::Text(text)) => send_text(text, fd),
+            // Its own copy: X11 apps hand that to each other without the desktop.
+            Some(HeldClipboard::X11) => {}
+            // A Wayland app holds it.
+            None => drop(request_data_device_client_selection(&self.seat, mime_type, fd)),
+        }
+    }
+
+    /// An X11 app copied something: the desktop holds it on that app's behalf.
+    fn new_selection(&mut self, _: XwmId, target: SelectionTarget, mime_types: Vec<String>) {
+        if target == SelectionTarget::Clipboard {
+            set_data_device_selection(&self.display, &self.seat, mime_types, HeldClipboard::X11);
+        }
+    }
+
+    fn cleared_selection(&mut self, _: XwmId, target: SelectionTarget) {
+        let held_for_x11 = matches!(
+            current_data_device_selection_userdata(&self.seat).as_deref(),
+            Some(HeldClipboard::X11)
+        );
+        if target == SelectionTarget::Clipboard && held_for_x11 {
+            clear_data_device_selection(&self.display, &self.seat);
+        }
+    }
 
     fn disconnected(&mut self, _: XwmId) {
         self.xwayland_stopped();

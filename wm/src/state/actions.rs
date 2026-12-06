@@ -29,6 +29,8 @@ use crate::{
     viewer::Click,
 };
 
+use smithay::wayland::selection::SelectionTarget;
+use super::HeldClipboard;
 use super::{
     signal_group, KeyScript, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL,
 };
@@ -205,9 +207,16 @@ impl State {
         Ok(())
     }
 
-    fn clipboard_get(&self) -> crate::Result<Reply> {
-        if let Some(text) = current_data_device_selection_userdata(&self.seat) {
-            return Ok(Reply::Value(json!({ "text": &**text })));
+    fn clipboard_get(&mut self) -> crate::Result<Reply> {
+        let held = current_data_device_selection_userdata(&self.seat).map(|held| held.clone());
+        match held {
+            Some(HeldClipboard::Text(text)) => return Ok(Reply::Value(json!({ "text": &*text }))),
+            Some(HeldClipboard::X11) => {
+                let (stream, writer) = UnixStream::pair()?;
+                self.x11_fetch_selection(SelectionTarget::Clipboard, "text/plain;charset=utf-8".into(), writer.into());
+                return Ok(Reply::Clipboard { stream, latin1: false });
+            }
+            None => {}
         }
         for mime in CLIPBOARD_MIMES {
             let (stream, writer) = UnixStream::pair()?;
@@ -613,15 +622,11 @@ impl State {
                     self.window(window_id)?.surface.send_close();
                 }
             }
-            Operation::ClipboardSet { text } => set_data_device_selection(
-                &self.display,
-                &self.seat,
-                CLIPBOARD_MIMES[..4]
-                    .iter()
-                    .map(|mime| (*mime).into())
-                    .collect(),
-                Arc::from(text),
-            ),
+            Operation::ClipboardSet { text } => {
+                let mime_types: Vec<String> = CLIPBOARD_MIMES[..4].iter().map(|mime| (*mime).into()).collect();
+                set_data_device_selection(&self.display, &self.seat, mime_types.clone(), HeldClipboard::Text(Arc::from(text)));
+                self.x11_offer_selection(SelectionTarget::Clipboard, Some(mime_types));
+            }
             Operation::WaitSettle { .. }
             | Operation::ClipboardGet
             | Operation::Shutdown
