@@ -248,6 +248,10 @@ pub(crate) struct State {
     /// Most-recently-focused window ids (last = most recent); closing a window or dialog
     /// returns focus to where the person was, not to whatever was created last.
     pub(super) focus_history: Vec<u64>,
+    /// While Alt+Tab is being pressed repeatedly: the windows in the order it walks them, most
+    /// recently used first. The order only changes once a window is used, so pressing again
+    /// goes further back and does not bounce between two windows.
+    pub(super) window_cycle: Option<Vec<u64>>,
     pub(super) fullscreen_window: Option<u64>,
     pub(super) palette: CommandPalette,
     pub(super) ui_text: TextCache,
@@ -374,6 +378,7 @@ impl State {
             overview: false,
             row_scroll_x: BTreeMap::new(),
             focus_history: Vec::new(),
+            window_cycle: None,
             fullscreen_window: None,
             palette: CommandPalette::default(),
             ui_text: TextCache::default(),

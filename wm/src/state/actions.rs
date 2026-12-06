@@ -258,6 +258,17 @@ impl State {
                 viewer.set_actor(actor);
             }
         }
+        // A run of Alt+Tab lasts until something else is done with the mouse or keyboard.
+        let ends_cycle = match &op {
+            Operation::Key { key } => super::toolbar::window_cycle_step(key).is_none(),
+            // Tab, and the Alt and Shift held with it.
+            Operation::RawKey { code, .. } => !matches!(code, 15 | 56 | 100 | 42 | 54),
+            Operation::Click { .. } | Operation::Drag { .. } | Operation::Scroll { .. } | Operation::Type { .. } => true,
+            _ => false,
+        };
+        if ends_cycle {
+            self.end_window_cycle();
+        }
         let result = match op {
             Operation::WaitSettle {
                 after_seq,
@@ -457,17 +468,16 @@ impl State {
                                 .find(|w| w.workspace == band.workspace_id && self.mapped(&w.surface) && w.shown.contains(x, y))
                                 .map(|w| w.id);
                             self.overview = false;
-                            self.switch_workspace(band.workspace_id);
-                            if let Some(id) = clicked {
-                                self.focus_mapped(id);
-                                self.relayout();
+                            match clicked {
+                                Some(id) => self.go_to_window(id),
+                                None => self.switch_workspace(band.workspace_id),
                             }
                             return Ok(json!({ "focusedRow": band.workspace_id, "overview": false, "window": clicked }));
                         }
                         if band.window_count == 0 {
                             let btns = crate::rows::empty_state_buttons(band.content);
                             if btns.launcher.contains(x, y) {
-                                self.palette.open(self.focused.is_some());
+                                self.open_palette();
                                 self.frame_changed();
                                 return Ok(json!({ "palette": true }));
                             }

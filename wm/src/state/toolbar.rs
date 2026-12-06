@@ -73,6 +73,67 @@ fn fix_size(surface: &ToplevelSurface, rect: Rect, alone: bool) {
     });
 }
 
+/// Which way a key combination steps through the windows, if it is Alt+Tab or Alt+Shift+Tab.
+pub(super) fn window_cycle_step(combo: &str) -> Option<isize> {
+    match combo.trim().to_ascii_lowercase().as_str() {
+        "alt+tab" => Some(1),
+        "alt+shift+tab" | "shift+alt+tab" => Some(-1),
+        _ => None,
+    }
+}
+
+/// The order Alt+Tab walks: `recent` (most recently used first) without windows that have
+/// closed, then any open window not in it yet.
+fn cycle_order(mut recent: Vec<u64>, open: &[u64]) -> Vec<u64> {
+    recent.retain(|id| open.contains(id));
+    for id in open {
+        if !recent.contains(id) {
+            recent.push(*id);
+        }
+    }
+    recent
+}
+
+/// The window `delta` steps from the current one, wrapping round; the first when none is current.
+fn cycle_step(order: &[u64], current: Option<u64>, delta: isize) -> Option<u64> {
+    let Some(at) = current.and_then(|id| order.iter().position(|o| *o == id)) else {
+        return order.first().copied();
+    };
+    order.get((at as isize + delta).rem_euclid(order.len() as isize) as usize).copied()
+}
+
+#[cfg(test)]
+mod window_cycle_tests {
+    use super::*;
+
+    #[test]
+    fn alt_tab_walks_back_through_recent_windows_and_wraps() {
+        // 3 is in use, 1 was used before it, 2 before that; 4 has opened but was never used.
+        let order = cycle_order(vec![3, 1, 2], &[1, 2, 3, 4]);
+        assert_eq!(order, [3, 1, 2, 4]);
+        assert_eq!(cycle_step(&order, Some(3), 1), Some(1));
+        assert_eq!(cycle_step(&order, Some(1), 1), Some(2));
+        assert_eq!(cycle_step(&order, Some(4), 1), Some(3));
+        assert_eq!(cycle_step(&order, Some(3), -1), Some(4));
+    }
+
+    #[test]
+    fn closed_windows_drop_out_and_no_current_window_starts_at_the_most_recent() {
+        let order = cycle_order(vec![3, 1, 2], &[1, 2]);
+        assert_eq!(order, [1, 2]);
+        assert_eq!(cycle_step(&order, None, 1), Some(1));
+        assert_eq!(cycle_step(&[], None, 1), None);
+    }
+
+    #[test]
+    fn only_alt_tab_steps_through_windows() {
+        assert_eq!(window_cycle_step("alt+Tab"), Some(1));
+        assert_eq!(window_cycle_step("alt+shift+Tab"), Some(-1));
+        assert_eq!(window_cycle_step("alt+Up"), None);
+        assert_eq!(window_cycle_step("super+Tab"), None);
+    }
+}
+
 impl State {
     pub(super) fn has_workspace_chrome(&self) -> bool {
         self.workspace_chrome || self.dashboard_url.is_some()
@@ -533,6 +594,11 @@ impl State {
                 self.relayout();
                 Ok(json!({ "action": "toggle-fullscreen", "fullscreen": self.fullscreen_window }))
             }
+            PaletteAction::FocusWindow(id) => {
+                self.overview = false;
+                self.go_to_window(id);
+                Ok(json!({ "action": "go-to-window", "window": id, "row": self.active_workspace }))
+            }
             PaletteAction::CloseWindow => {
                 let closed = self.focused;
                 if let Some(wid) = closed {
@@ -578,7 +644,7 @@ impl State {
                 if self.palette.open {
                     self.palette.close();
                 } else {
-                    self.palette.open(self.focused.is_some());
+                    self.open_palette();
                 }
                 self.frame_changed();
                 Ok(json!({ "toolbarAction": id, "palette": self.palette.open }))
@@ -616,6 +682,63 @@ impl State {
             }),
             "clock" => Ok(json!({ "toolbarAction": "clock" })),
             _ => Ok(json!({ "toolbarAction": id, "ignored": true })),
+        }
+    }
+
+    /// Opens the Menu, listing the open windows along with what can be started.
+    pub(super) fn open_palette(&mut self) {
+        let windows: Vec<crate::palette::OpenWindow> = self
+            .windows()
+            .into_iter()
+            .filter(|w| !w.docked)
+            .map(|w| crate::palette::OpenWindow {
+                id: w.id,
+                title: w.title.unwrap_or_default(),
+                app: w.app_id.unwrap_or_default(),
+                row: w.workspace,
+            })
+            .collect();
+        self.palette.open(self.focused.is_some(), &windows);
+    }
+
+    /// Shows a window wherever it is: its row, scrolled to it, with the keyboard.
+    pub(super) fn go_to_window(&mut self, id: u64) {
+        let Some(row) = self.windows.iter().find(|w| w.id == id && self.mapped(&w.surface)).map(|w| w.workspace) else {
+            return;
+        };
+        // Not `switch_workspace`: that focuses the row's last window on the way, which would
+        // count as having used it.
+        if row != self.active_workspace {
+            self.active_workspace = row;
+            self.fullscreen_window = None;
+        }
+        self.focus_mapped(id);
+        self.relayout();
+        self.frame_changed();
+    }
+
+    /// Alt+Tab: the window used before this one; pressed again, the one before that.
+    pub(super) fn cycle_windows(&mut self, delta: isize) {
+        let open: Vec<u64> = self
+            .windows
+            .iter()
+            .filter(|w| !w.meta.docked && self.mapped(&w.surface))
+            .map(|w| w.id)
+            .collect();
+        let recent = self.focus_history.iter().rev().copied();
+        let order = cycle_order(self.window_cycle.take().unwrap_or_else(|| recent.collect()), &open);
+        if let Some(next) = cycle_step(&order, self.focused, delta) {
+            self.go_to_window(next);
+        }
+        self.window_cycle = Some(order);
+    }
+
+    /// Any other input ends a run of Alt+Tab: the window arrived at becomes the most recent,
+    /// and the ones passed on the way keep their places.
+    pub(super) fn end_window_cycle(&mut self) {
+        if let Some(order) = self.window_cycle.take() {
+            self.focus_history = order.into_iter().rev().filter(|id| Some(*id) != self.focused).collect();
+            self.focus_history.extend(self.focused);
         }
     }
 
@@ -723,6 +846,16 @@ impl State {
     pub(super) fn try_wm_key_combo(&mut self, combo: &str) -> crate::Result<Option<Value>> {
         let lower = combo.trim().to_ascii_lowercase();
 
+        // Alt belongs to the apps (Alt+F4, Alt+Up, menu letters). Alt+Tab alone is the desktop's.
+        if let Some(delta) = window_cycle_step(&lower) {
+            if !self.has_workspace_chrome() {
+                return Ok(None);
+            }
+            self.palette.close();
+            self.cycle_windows(delta);
+            return Ok(Some(json!({ "shortcut": "switch-window", "focused": self.focused, "row": self.active_workspace })));
+        }
+
         // Command Palette keyboard routing when open
         if self.palette.open {
             match lower.as_str() {
@@ -771,9 +904,9 @@ impl State {
                     self.frame_changed();
                     return Ok(Some(json!({ "paletteQuery": self.palette.query })));
                 }
-                // WM shortcuts (Super/Alt) are handled below; any other key stays in the Menu
-                // instead of reaching the window behind it.
-                k if !(k.starts_with("super+") || k.starts_with("meta+") || k.starts_with("alt+")) => {
+                // Super shortcuts are handled below; any other key stays in the Menu instead of
+                // reaching the window behind it.
+                k if !(k.starts_with("super+") || k.starts_with("meta+")) => {
                     return Ok(Some(json!({ "paletteQuery": self.palette.query })));
                 }
                 _ => {}
@@ -791,11 +924,8 @@ impl State {
             return Ok(None);
         }
 
-        // WM Super/Meta/Alt shortcuts
-        let key_part = lower
-            .strip_prefix("super+")
-            .or_else(|| lower.strip_prefix("meta+"))
-            .or_else(|| lower.strip_prefix("alt+"));
+        // Desktop shortcuts are on Super (also called Meta).
+        let key_part = lower.strip_prefix("super+").or_else(|| lower.strip_prefix("meta+"));
         let Some(k) = key_part else {
             return Ok(None);
         };
@@ -804,7 +934,7 @@ impl State {
                 if self.palette.open {
                     self.palette.close();
                 } else {
-                    self.palette.open(self.focused.is_some());
+                    self.open_palette();
                 }
                 self.frame_changed();
                 Ok(Some(json!({ "shortcut": "palette", "open": self.palette.open })))
@@ -918,8 +1048,12 @@ impl State {
             return Ok(if self.palette.open { Some(json!({ "palette": true })) } else { None });
         }
 
-        // Intercept Super/Alt shortcuts
-        if self.has_workspace_chrome() && (self.mod_super || self.mod_alt) {
+        if self.mod_alt && !self.mod_super && code == 15 {
+            return self.try_wm_key_combo(if self.mod_shift { "alt+shift+tab" } else { "alt+tab" });
+        }
+
+        // Intercept Super shortcuts
+        if self.has_workspace_chrome() && self.mod_super {
             let mapped = if self.mod_shift {
                 match code {
                     35 | 105 => Some("super+shift+left"),

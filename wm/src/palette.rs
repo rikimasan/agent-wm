@@ -34,6 +34,16 @@ pub(crate) enum PaletteAction {
     CloseWindow,
     MoveWindowToNewRow,
     MoveWindowRow(i32),
+    /// Go to a window that is already open.
+    FocusWindow(u64),
+}
+
+/// A window that is open, as the Menu lists it.
+pub(crate) struct OpenWindow {
+    pub id: u64,
+    pub title: String,
+    pub app: String,
+    pub row: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -179,15 +189,29 @@ fn item_matches(it: &PaletteItem, q: &str) -> bool {
     q.split_whitespace().all(|w| hay.contains(w))
 }
 
+fn open_window_item(window: &OpenWindow) -> PaletteItem {
+    PaletteItem {
+        title: if window.title.is_empty() { window.app.clone() } else { window.title.clone() },
+        subtitle: format!("Go to this open window in row {}", window.row),
+        tag: "Open".into(),
+        keywords: window.app.clone(),
+        action: PaletteAction::FocusWindow(window.id),
+    }
+}
+
 impl CommandPalette {
     /// `window_focused`: list actions for the focused window first, where they are visible
     /// without scrolling (blind trials showed people miss them below the app launchers).
-    pub(crate) fn open(&mut self, window_focused: bool) {
+    pub(crate) fn open(&mut self, window_focused: bool, windows: &[OpenWindow]) {
         self.open = true;
         self.query.clear();
         self.query_selected = false;
         self.selected = 0;
         self.rebuild_items();
+        // After the apps: searching for a window by name finds it, and the list shows what is
+        // open without pushing the launchers down.
+        let at = self.items.iter().position(|it| it.tag != "App").unwrap_or(self.items.len());
+        self.items.splice(at..at, windows.iter().map(open_window_item));
         if window_focused {
             self.items.sort_by_key(|it| match it.action {
                 PaletteAction::CloseWindow
@@ -547,5 +571,15 @@ mod search_tests {
         assert!(item_matches(&thunar, "file manager"));
         assert!(item_matches(&thunar, "explorer"));
         assert!(!item_matches(&thunar, "pdf"));
+    }
+
+    #[test]
+    fn an_open_window_is_found_by_its_title_or_app() {
+        let window = OpenWindow { id: 4, title: "~/Documents/shopping.txt - Mousepad".into(), app: "org.xfce.mousepad".into(), row: 2 };
+        let item = open_window_item(&window);
+        assert!(item_matches(&item, "shopping"));
+        assert!(item_matches(&item, "mousepad"));
+        assert!(matches!(item.action, PaletteAction::FocusWindow(4)));
+        assert_eq!(item.subtitle, "Go to this open window in row 2");
     }
 }
