@@ -4,13 +4,15 @@
 use smithay::{
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
-        wayland_server::protocol::wl_surface::WlSurface,
+        wayland_server::{protocol::wl_surface::WlSurface, Resource},
     },
     wayland::{
         compositor::with_states,
         shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData},
     },
 };
+
+use smithay::{utils::Rectangle, xwayland::X11Surface};
 
 use crate::layout::Rect;
 
@@ -27,31 +29,47 @@ const TILED_EDGES: [xdg_toplevel::State; 4] = [
 pub(super) enum WindowSurface {
     /// A Wayland app's window.
     Xdg(ToplevelSurface),
+    /// An X11 app's window, and the surface Xwayland draws it on.
+    X11 { window: X11Surface, surface: WlSurface },
 }
 
 impl WindowSurface {
     pub(super) fn wl_surface(&self) -> &WlSurface {
         match self {
             Self::Xdg(top) => top.wl_surface(),
+            Self::X11 { surface, .. } => surface,
         }
     }
 
     pub(super) fn alive(&self) -> bool {
         match self {
             Self::Xdg(top) => top.alive(),
+            Self::X11 { window, surface } => window.alive() && surface.is_alive(),
         }
     }
 
-    /// The window this one belongs to, if it is a dialog of another. Dialogs float over their
-    /// parent at their own size and are not given a place in a row.
-    pub(super) fn parent(&self) -> Option<WlSurface> {
-        match self {
-            Self::Xdg(top) => top.parent(),
-        }
-    }
-
+    /// Whether this is a dialog of another window. Dialogs float over their parent at their
+    /// own size and are not given a place in a row.
     pub(super) fn is_dialog(&self) -> bool {
-        self.parent().is_some()
+        match self {
+            Self::Xdg(top) => top.parent().is_some(),
+            Self::X11 { window, .. } => window.is_transient_for().is_some(),
+        }
+    }
+
+    /// Whether this is a dialog of `other`.
+    pub(super) fn is_dialog_of(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Xdg(top), _) => top.parent().is_some_and(|parent| &parent == other.wl_surface()),
+            (Self::X11 { window, .. }, Self::X11 { window: parent, .. }) => {
+                window.is_transient_for() == Some(parent.window_id())
+            }
+            (Self::X11 { .. }, Self::Xdg(_)) => false,
+        }
+    }
+
+    pub(super) fn is_x11(&self, other: &X11Surface) -> bool {
+        matches!(self, Self::X11 { window, .. } if window == other)
     }
 
     pub(super) fn title_and_app(&self) -> (Option<String>, Option<String>) {
@@ -60,12 +78,14 @@ impl WindowSurface {
                 let attributes = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
                 (attributes.title.clone(), attributes.app_id.clone())
             }),
+            Self::X11 { window, .. } => (Some(window.title()), Some(window.class())),
         }
     }
 
     pub(super) fn send_close(&self) {
         match self {
             Self::Xdg(top) => top.send_close(),
+            Self::X11 { window, .. } => drop(window.close()),
         }
     }
 
@@ -82,6 +102,7 @@ impl WindowSurface {
                 });
                 top.send_pending_configure();
             }
+            Self::X11 { window, .. } => drop(window.set_activated(active)),
         }
     }
 
@@ -90,6 +111,7 @@ impl WindowSurface {
     pub(super) fn ensure_configured(&self) -> bool {
         match self {
             Self::Xdg(top) => top.ensure_configured(),
+            Self::X11 { .. } => true,
         }
     }
 
@@ -97,6 +119,8 @@ impl WindowSurface {
     pub(super) fn awaits_first_size(&self) -> bool {
         match self {
             Self::Xdg(top) => !top.is_initial_configure_sent(),
+            // An X11 window is sized when it is paired with its surface, without asking.
+            Self::X11 { .. } => false,
         }
     }
 
@@ -115,6 +139,7 @@ impl WindowSurface {
                 }
                 top.send_configure();
             }
+            Self::X11 { .. } => {}
         }
     }
 
@@ -122,6 +147,7 @@ impl WindowSurface {
     pub(super) fn unmapped(&self) {
         match self {
             Self::Xdg(top) => top.reset_initial_configure_sent(),
+            Self::X11 { .. } => {}
         }
     }
 
@@ -131,6 +157,11 @@ impl WindowSurface {
             Self::Xdg(top) => {
                 fix_size(top, rect, alone);
                 top.send_pending_configure();
+            }
+            Self::X11 { window, .. } => {
+                // "Maximized" tells an X11 app its size is not its own to change.
+                let _ = window.set_maximized(true);
+                let _ = window.configure(Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into()));
             }
         }
     }
@@ -148,6 +179,11 @@ impl WindowSurface {
                 });
                 top.send_pending_configure();
             }
+            Self::X11 { window, .. } => {
+                let own = window.geometry().size;
+                let size = if too_big { (rect.width, rect.height).into() } else { own };
+                let _ = window.configure(Rectangle::new((rect.x, rect.y).into(), size));
+            }
         }
     }
 
@@ -163,6 +199,10 @@ impl WindowSurface {
                 });
                 top.send_configure();
             }
+            Self::X11 { window, .. } => {
+                let at = window.geometry().loc;
+                let _ = window.configure(Rectangle::new(at, (width, height).into()));
+            }
         }
     }
 
@@ -173,6 +213,11 @@ impl WindowSurface {
             Self::Xdg(top) => {
                 let given = top.current_state().size?;
                 (top.with_pending_state(|latest| latest.size) == Some(given)).then_some((given.w, given.h))
+            }
+            // X11 has no acknowledgement: the size last sent is the one it should be drawing.
+            Self::X11 { window, .. } => {
+                let size = window.geometry().size;
+                Some((size.w, size.h))
             }
         }
     }

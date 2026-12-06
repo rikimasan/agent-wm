@@ -126,6 +126,7 @@ impl State {
             focus.map(|(_, surface)| surface),
             SERIAL_COUNTER.next_serial(),
         );
+        self.focus_x11(self.focused);
         self.frame_changed();
     }
 

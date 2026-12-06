@@ -1,3 +1,4 @@
+mod xwayland;
 mod drawer;
 mod rows;
 mod input;
@@ -177,9 +178,9 @@ impl Drop for RuntimeDir {
     }
 }
 
-struct Runtime {
+pub(crate) struct Runtime {
     display: Display<State>,
-    state: State,
+    pub(crate) state: State,
 }
 
 fn run(options: Options) -> Result<()> {
@@ -241,6 +242,7 @@ fn run(options: Options) -> Result<()> {
         display,
     };
     runtime.state.refresh_viewer()?;
+    xwayland::start(&handle, &runtime.display.handle());
 
     let mut stdout = io::stdout().lock();
     writeln!(

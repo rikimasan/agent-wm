@@ -59,11 +59,17 @@ impl CompositorHandler for State {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        if let Some(xwayland) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &xwayland.compositor_state;
+        }
         &client.get_data::<ClientState>().unwrap().compositor
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         self.popups.commit(surface);
+        if Self::is_xwayland_surface(surface) {
+            self.x11_surface_seen(surface);
+        }
         let id = surface.id();
         let previously_mapped = self.pixels.contains_key(&id);
         let top = self
@@ -309,42 +315,12 @@ impl XdgShellHandler for State {
             .and_then(|c| c.get_credentials(&self.display).ok())
             .map(|cred| cred.pid as u32);
 
-        // Match against pending spawns by PID ancestry (falls back to first pending spawn).
-        let pending_idx = client_pid.and_then(|cpid| {
-            self.pending_spawns
-                .iter()
-                .position(|p| rows::pid_descends_from(cpid, p.pid))
-        });
-        let (meta, workspace) = if let Some(idx) = pending_idx {
-            let p = self.pending_spawns.remove(idx);
-            (p.meta, p.workspace)
-        } else {
-            (WindowMeta::default(), self.active_workspace)
-        };
-
         // Its size is decided when it asks for its first configure (see `commit`): only then is
         // it known whether it is a dialog, which picks its own size.
-        let rect = Rect::full(self.size);
         surface.with_pending_state(|pending| {
             pending.states.set(xdg_toplevel::State::Activated);
         });
-        let surface = WindowSurface::Xdg(surface);
-        let id = self.next_window_id;
-        self.next_window_id += 1;
-        self.windows.push(Window {
-            id,
-            surface,
-            rect,
-            shown: rect,
-            surface_rev: 1,
-            meta,
-            pid: client_pid,
-            workspace,
-            width_fraction: 0.0,
-            size_mismatch: None,
-            size_mismatch_since: None,
-            min_size: (0, 0),
-        });
+        self.add_window(WindowSurface::Xdg(surface), client_pid);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -440,6 +416,41 @@ impl XdgShellHandler for State {
 }
 
 impl State {
+    /// Starts tracking a new window of either kind, in the row of the spawn it came from.
+    pub(super) fn add_window(&mut self, surface: WindowSurface, client_pid: Option<u32>) -> u64 {
+        // Match against pending spawns by PID ancestry (falls back to first pending spawn).
+        let pending_idx = client_pid.and_then(|cpid| {
+            self.pending_spawns
+                .iter()
+                .position(|p| rows::pid_descends_from(cpid, p.pid))
+        });
+        let (meta, workspace) = if let Some(idx) = pending_idx {
+            let p = self.pending_spawns.remove(idx);
+            (p.meta, p.workspace)
+        } else {
+            (WindowMeta::default(), self.active_workspace)
+        };
+
+        let rect = Rect::full(self.size);
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        self.windows.push(Window {
+            id,
+            surface,
+            rect,
+            shown: rect,
+            surface_rev: 1,
+            meta,
+            pid: client_pid,
+            workspace,
+            width_fraction: 0.0,
+            size_mismatch: None,
+            size_mismatch_since: None,
+            min_size: (0, 0),
+        });
+        id
+    }
+
     /// Records when a window stops filling the space it was given, or starts again differently.
     /// Compares what the window drew with the size it had acknowledged by then, so one that is
     /// still catching up with a new size is not counted.

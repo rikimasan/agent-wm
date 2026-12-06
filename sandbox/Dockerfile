@@ -81,10 +81,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Everyday desktop apps (agent-wm is a general Linux desktop WM, not a dev-only shell):
 # files, text, images, PDFs, media, calculator. Wayland-native or GTK3 (Wayland backend).
+# xwayland: runs apps that only speak X11 (GIMP 2, xterm); agent-wm manages their windows.
 # `file` + shared-mime-info: xdg-open (no DE) needs them to detect types, else "no method available".
 RUN apt-get update && apt-get install -y --no-install-recommends \
     thunar \
     mousepad \
+    xwayland \
     imv \
     zathura zathura-pdf-poppler \
     mpv \

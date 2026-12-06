@@ -3,6 +3,7 @@ mod scene;
 mod surface;
 mod toolbar;
 mod wayland;
+mod xwayland;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -255,6 +256,15 @@ pub(crate) struct State {
     /// recently used first. The order only changes once a window is used, so pressing again
     /// goes further back and does not bounce between two windows.
     pub(super) window_cycle: Option<Vec<u64>>,
+    pub(super) xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState,
+    /// The X11 window manager connection, while Xwayland is running.
+    pub(super) xwm: Option<smithay::xwayland::X11Wm>,
+    /// The X display apps are pointed at (`DISPLAY=:N`), while Xwayland is running.
+    pub(super) x_display: Option<u32>,
+    /// X11 windows that asked to be shown and are not yet paired with a surface.
+    pub(super) x11_waiting: Vec<smithay::xwayland::X11Surface>,
+    /// Surfaces Xwayland has drawn on that no window owns yet.
+    pub(super) x11_unowned: Vec<WlSurface>,
     pub(super) fullscreen_window: Option<u64>,
     pub(super) palette: CommandPalette,
     pub(super) ui_text: TextCache,
@@ -295,6 +305,7 @@ impl State {
         );
         XdgDecorationState::new::<Self>(&display);
         let data_device = DataDeviceState::new::<Self>(&display);
+        let xwayland_shell = smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&display);
         OutputManagerState::new_with_xdg_output::<Self>(&display);
         let output = Output::new(
             "AGENT-1".into(),
@@ -382,6 +393,11 @@ impl State {
             row_scroll_x: BTreeMap::new(),
             focus_history: Vec::new(),
             window_cycle: None,
+            xwayland_shell,
+            xwm: None,
+            x_display: None,
+            x11_waiting: Vec::new(),
+            x11_unowned: Vec::new(),
             fullscreen_window: None,
             palette: CommandPalette::default(),
             ui_text: TextCache::default(),
@@ -491,6 +507,12 @@ impl State {
             .env_remove("DISPLAY")
             .env("WAYLAND_DISPLAY", &self.wayland_display)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir);
+        // X11 apps find Xwayland through DISPLAY. Without it they must not inherit one that
+        // points somewhere else.
+        match self.x_display {
+            Some(display) => command.env("DISPLAY", format!(":{display}")),
+            None => command.env_remove("DISPLAY"),
+        };
         // Auto-wire standard OpenTelemetry OTLP/HTTP endpoint into every workspace child
         // so any OTel-instrumented app/server/test runner streams spans straight to the WM flamechart.
         if self.view_port > 0 {
@@ -519,8 +541,8 @@ impl State {
 
     /// For a transient dialog window, the id of the window it belongs to (its xdg parent).
     pub(super) fn dialog_parent(&self, id: u64) -> Option<u64> {
-        let parent = self.windows.iter().find(|w| w.id == id)?.surface.parent()?;
-        self.windows.iter().find(|w| w.surface.wl_surface() == &parent).map(|w| w.id)
+        let dialog = &self.windows.iter().find(|w| w.id == id)?.surface;
+        self.windows.iter().find(|w| dialog.is_dialog_of(&w.surface)).map(|w| w.id)
     }
 
     pub(super) fn mapped(&self, surface: &surface::WindowSurface) -> bool {
