@@ -2,13 +2,15 @@ import CoreGraphics
 import Foundation
 
 // The agent-wm viewer protocol, exactly as the Linux `agent-wm-view` uses it:
-//   GET  /stream       framed change notices (8-byte header: type at [0], LE u32 length at [4..8])
-//   GET  /frame.rgba   the composed screen (X-Width / X-Height headers, RGBA body)
+//   GET  /stream       the screen as it changes, in frames (8-byte header: type at [0], LE u32
+//                      length at [4..8]): each texture once and again when it changes, then the
+//                      scene that places them
 //   POST /act          input: move / pointer_down / pointer_up / scroll / raw_key, with "actor": "human"
 // Every request carries `Authorization: Bearer $AGENT_WM_TOKEN`.
-// The viewer draws nothing of its own; everything on screen comes from agent-wm.
+// The viewer places what agent-wm sends and draws nothing of its own.
 
 private let msgSceneJson: UInt8 = 1
+private let msgTexture: UInt8 = 2
 
 /// `Authorization` header line for agent-wm, from `AGENT_WM_TOKEN` (set by agent-harness when it
 /// launches the viewer). agent-wm rejects requests without it.
@@ -17,14 +19,14 @@ private let authHeader: String = {
     return "Authorization: Bearer \(token)\r\n"
 }()
 
-struct ComposedFrame {
-    let width: Int
-    let height: Int
-    let image: CGImage
+/// One thing agent-wm sent: a texture's pixels, or the scene that places the textures sent so far.
+enum StreamEvent {
+    case texture(id: UInt64, rev: UInt64, width: Int, height: Int, rgba: Data)
+    case scene(Scene)
 }
 
-/// Follows `/stream` and fetches the composed frame whenever agent-wm reports a change.
-/// Callbacks run on the stream thread; the caller hops to the main thread.
+/// Follows `/stream`. Events arrive in the order agent-wm sent them: a scene always comes after
+/// the textures it uses. Callbacks run on the stream thread; the caller hops to the main thread.
 final class FrameStream: @unchecked Sendable {
     private let host: String
     private let port: UInt16
@@ -32,7 +34,7 @@ final class FrameStream: @unchecked Sendable {
     private var currentFd: Int32 = -1
     private var stopped = false
 
-    var onFrame: ((ComposedFrame) -> Void)?
+    var onEvent: ((StreamEvent) -> Void)?
     var onConnectionChanged: ((Bool) -> Void)?
 
     init(host: String, port: UInt16) {
@@ -66,9 +68,6 @@ final class FrameStream: @unchecked Sendable {
     private func run() {
         var backoff = 0.12
         while !isStopped {
-            if let frame = fetchFrame(host: host, port: port) {
-                onFrame?(frame)
-            }
             let fd = connectTcp(host: host, port: port)
             guard fd >= 0 else {
                 onConnectionChanged?(false)
@@ -100,10 +99,13 @@ final class FrameStream: @unchecked Sendable {
             while !isStopped, readExact(fd: fd, into: &header) {
                 let len = Int(UInt32(header[4]) | UInt32(header[5]) << 8 | UInt32(header[6]) << 16 | UInt32(header[7]) << 24)
                 if len > 64 * 1024 * 1024 { break }
-                // Per-window textures and heartbeats are not needed: the composed frame is the screen.
-                guard skip(fd: fd, count: len) else { break }
-                if header[0] == msgSceneJson, let frame = fetchFrame(host: host, port: port) {
-                    onFrame?(frame)
+                var payload = Data(count: len)
+                let ok = payload.withUnsafeMutableBytes { raw in raw.baseAddress.map { readRaw(fd: fd, $0, len) } ?? (len == 0) }
+                guard ok else { break }
+                if header[0] == msgTexture, let event = textureEvent(payload) {
+                    onEvent?(event)
+                } else if header[0] == msgSceneJson, let scene = parseScene(payload) {
+                    onEvent?(.scene(scene))
                 }
             }
             onConnectionChanged?(false)
@@ -194,24 +196,40 @@ final class ActionClient: @unchecked Sendable {
 
 // MARK: - HTTP over a blocking socket (loopback only; mirrors the Linux viewer's std::net code)
 
-private func fetchFrame(host: String, port: UInt16) -> ComposedFrame? {
-    let fd = connectTcp(host: host, port: port)
-    guard fd >= 0 else { return nil }
-    defer { Darwin.close(fd) }
-    let req = "GET /frame.rgba HTTP/1.1\r\nHost: \(host):\(port)\r\n\(authHeader)Connection: close\r\n\r\n"
-    guard writeAll(fd: fd, data: Data(req.utf8)),
-          let (status, headers, body) = readResponse(fd: fd), status == 200,
-          let w = headers["x-width"].flatMap(Int.init), let h = headers["x-height"].flatMap(Int.init),
-          w > 0, h > 0, body.count >= w * h * 4,
-          let provider = CGDataProvider(data: body as CFData),
-          let image = CGImage(
-              width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
-              space: CGColorSpace(name: CGColorSpace.sRGB)!,
-              // agent-wm frames are opaque; ignore the alpha byte like the Linux viewer does.
-              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-              provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+/// A texture frame's payload: id, revision (LE u64 each), width, height (LE u32 each), then RGBA.
+private func textureEvent(_ payload: Data) -> StreamEvent? {
+    guard payload.count >= 24 else { return nil }
+    func number<T: FixedWidthInteger>(_ at: Int, _: T.Type) -> T {
+        payload.subdata(in: at..<at + MemoryLayout<T>.size).withUnsafeBytes { T(littleEndian: $0.loadUnaligned(as: T.self)) }
+    }
+    let (width, height) = (Int(number(16, UInt32.self)), Int(number(20, UInt32.self)))
+    let rgba = payload.subdata(in: 24..<payload.count)
+    guard width > 0, height > 0, rgba.count == width * height * 4 else { return nil }
+    return .texture(id: number(0, UInt64.self), rev: number(8, UInt64.self), width: width, height: height, rgba: rgba)
+}
+
+private func parseScene(_ payload: Data) -> Scene? {
+    guard let json = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+          let width = json["width"] as? Int, let height = json["height"] as? Int, width > 0, height > 0,
+          let list = json["layers"] as? [[String: Any]]
     else { return nil }
-    return ComposedFrame(width: w, height: h, image: image)
+    var layers: [SceneLayer] = []
+    for item in list {
+        guard let dst = item["dst"] as? [Int], dst.count == 4, let clip = item["clip"] as? [Int], clip.count == 4 else { return nil }
+        let content: SceneLayer.Content
+        if let id = (item["texture"] as? String).flatMap(UInt64.init), let rev = (item["rev"] as? String).flatMap(UInt64.init) {
+            content = .texture(id: id, rev: rev)
+        } else if let color = item["color"] as? [Int], color.count == 4 {
+            content = .fill(SIMD4(Float(color[0]), Float(color[1]), Float(color[2]), Float(color[3])) / 255)
+        } else {
+            return nil
+        }
+        layers.append(SceneLayer(
+            content: content,
+            dst: SIMD4(Float(dst[0]), Float(dst[1]), Float(dst[2]), Float(dst[3])),
+            clip: (clip[0], clip[1], clip[2], clip[3])))
+    }
+    return Scene(width: width, height: height, layers: layers)
 }
 
 private func connectTcp(host: String, port: UInt16) -> Int32 {
@@ -266,18 +284,6 @@ private func readRaw(fd: Int32, _ ptr: UnsafeMutableRawPointer, _ count: Int) ->
 private func readExact(fd: Int32, into buf: inout [UInt8]) -> Bool {
     let count = buf.count
     return buf.withUnsafeMutableBytes { raw in raw.baseAddress.map { readRaw(fd: fd, $0, count) } ?? (count == 0) }
-}
-
-private func skip(fd: Int32, count: Int) -> Bool {
-    var left = count
-    var scratch = [UInt8](repeating: 0, count: min(count, 1 << 20))
-    while left > 0 {
-        let n = min(left, scratch.count)
-        let ok = scratch.withUnsafeMutableBytes { readRaw(fd: fd, $0.baseAddress!, n) }
-        if !ok { return false }
-        left -= n
-    }
-    return true
 }
 
 /// Reads a status line and headers (lower-cased names). Bounded at 16 KiB.

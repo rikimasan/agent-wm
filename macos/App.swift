@@ -1,24 +1,53 @@
 import AppKit
+import Metal
+import QuartzCore
 
 // agent-wm-view for macOS: a window onto an agent-wm screen, nothing more.
-// It shows the composed frame agent-wm renders and forwards input exactly like the Linux
+// It composes the layers agent-wm sends, on the GPU, and forwards input exactly like the Linux
 // `agent-wm-view` (wm/src/bin/agent-wm-view.rs): pointer as moves, button presses and releases, and scrolls in screen
 // coordinates, keyboard as raw evdev key presses/releases. All UI (menus, toolbar, focus,
 // shortcuts) belongs to agent-wm, so humans see and do the same thing on every platform.
 
-/// Shows the latest frame scaled to the view (like the Linux viewer: no letterboxing) and
-/// turns pointer events into agent-wm actions.
+/// Shows the screen scaled to the view (like the Linux viewer: no letterboxing) and turns
+/// pointer events into agent-wm actions.
 final class ScreenView: NSView {
     private let actions: ActionClient
+    private let renderer: Renderer
+    private let metal = CAMetalLayer()
     private var screenSize: (w: Int, h: Int)?
 
-    init(actions: ActionClient) {
+    init(actions: ActionClient, renderer: Renderer) {
         self.actions = actions
+        self.renderer = renderer
         super.init(frame: .zero)
+        metal.device = renderer.device
+        metal.pixelFormat = Renderer.pixelFormat
+        // agent-wm's pixels are sRGB and are shown as they are.
+        metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        metal.isOpaque = true
         wantsLayer = true
-        layer?.backgroundColor = NSColor(srgbRed: 0.05, green: 0.06, blue: 0.09, alpha: 1).cgColor
-        layer?.contentsGravity = .resize
-        layer?.magnificationFilter = .linear
+    }
+
+    override func makeBackingLayer() -> CALayer { metal }
+
+    /// The drawable has one pixel per display pixel, whatever the window's size.
+    private func fitDrawable() {
+        let scale = window?.backingScaleFactor ?? 1
+        let size = CGSize(width: max(bounds.width * scale, 1), height: max(bounds.height * scale, 1))
+        if metal.drawableSize != size {
+            metal.drawableSize = size
+            renderer.draw(to: metal)
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitDrawable()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        fitDrawable()
     }
 
     @available(*, unavailable)
@@ -28,12 +57,11 @@ final class ScreenView: NSView {
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func show(_ frame: ComposedFrame) {
-        screenSize = (frame.width, frame.height)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer?.contents = frame.image
-        CATransaction.commit()
+    /// Draw the scene the renderer now holds.
+    func show(_ scene: Scene) {
+        screenSize = (scene.width, scene.height)
+        fitDrawable()
+        renderer.draw(to: metal)
     }
 
     func setConnected(_ connected: Bool) {
@@ -158,16 +186,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var view: ScreenView!
     private var keys: KeyForwarder?
     private var sized = false
+    private let renderer: Renderer
+    /// Write the first scene composed to this file and quit, in place of opening a window on it.
+    private let snapshot: String?
 
-    init(host: String, port: UInt16, title: String) {
+    init(host: String, port: UInt16, title: String, renderer: Renderer, snapshot: String?) {
         self.title = title
+        self.renderer = renderer
+        self.snapshot = snapshot
         stream = FrameStream(host: host, port: port)
         actions = ActionClient(host: host, port: port)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
-        view = ScreenView(actions: actions)
+        view = ScreenView(actions: actions, renderer: renderer)
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -176,12 +209,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentView = view
         window.delegate = self
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(view)
-        keys = KeyForwarder(actions: actions, window: window)
+        if snapshot == nil {
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(view)
+            keys = KeyForwarder(actions: actions, window: window)
+        }
 
-        stream.onFrame = { [weak self] frame in
-            DispatchQueue.main.async { self?.show(frame) }
+        stream.onEvent = { [weak self] event in
+            DispatchQueue.main.async { self?.take(event) }
         }
         stream.onConnectionChanged = { [weak self] connected in
             DispatchQueue.main.async {
@@ -191,11 +226,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         stream.start()
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        if snapshot == nil {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
-    private func show(_ frame: ComposedFrame) {
+    private func take(_ event: StreamEvent) {
+        switch event {
+        case .texture(let id, let rev, let width, let height, let rgba):
+            renderer.setTexture(id: id, rev: rev, width: width, height: height, rgba: rgba)
+        case .scene(let scene):
+            renderer.setScene(scene)
+            if let snapshot {
+                let written = renderer.writeSnapshot(to: snapshot)
+                if !written { fputs("could not write \(snapshot)\n", stderr) }
+                exit(written ? 0 : 1)
+            }
+            show(scene)
+        }
+    }
+
+    private func show(_ frame: Scene) {
         if !sized, let screen = window.screen ?? NSScreen.main {
             // First frame: open at agent-wm's size (one screen pixel per point), shrunk to fit.
             sized = true
@@ -237,6 +289,7 @@ enum AgentWmViewMain {
         var host = "127.0.0.1"
         var port: UInt16 = 8088
         var title = "Agent WM"
+        var snapshot: String?
         var args = CommandLine.arguments.dropFirst().makeIterator()
         while let flag = args.next() {
             switch flag {
@@ -248,8 +301,9 @@ enum AgentWmViewMain {
                 }
                 port = p
             case "--title": if let v = args.next() { title = v }
+            case "--snapshot": snapshot = args.next()
             case "-h", "--help":
-                print("Usage: agent-wm-view [--host 127.0.0.1] [--port 8088] [--title \"Agent WM\"]")
+                print("Usage: agent-wm-view [--host 127.0.0.1] [--port 8088] [--title \"Agent WM\"] [--snapshot out.png]")
                 exit(0)
             default:
                 fputs("Unknown option: \(flag)\n", stderr)
@@ -257,7 +311,14 @@ enum AgentWmViewMain {
             }
         }
         let app = NSApplication.shared
-        let delegate = AppDelegate(host: host, port: port, title: title)
+        let renderer: Renderer
+        do {
+            renderer = try Renderer()
+        } catch {
+            fputs("agent-wm-view: \(error)\n", stderr)
+            exit(1)
+        }
+        let delegate = AppDelegate(host: host, port: port, title: title, renderer: renderer, snapshot: snapshot)
         app.delegate = delegate
         app.run()
     }
