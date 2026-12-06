@@ -109,6 +109,20 @@ pub(crate) enum Operation {
         #[serde(default)]
         window_id: Option<u64>,
     },
+    /// A button going down and coming back up as two events, as a mouse sends them. `click`
+    /// and `drag` are the same two events with nothing or a movement in between.
+    PointerDown {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: Button,
+    },
+    PointerUp {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: Button,
+    },
     Drag {
         x1: f64,
         y1: f64,

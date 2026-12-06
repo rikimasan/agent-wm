@@ -22,7 +22,7 @@ use harness_core::now_ms;
 
 use crate::{
     drawer::NATIVE_DRAWER_ID,
-    input::{self, KeyOutcome},
+    input::{self, Button, KeyOutcome},
     layout::{LayoutMode, Rect, WindowMeta, TOP_BAR_HEIGHT},
     render,
     rpc::{self, Actor, Operation, Reply, ReplySender, Request},
@@ -32,7 +32,7 @@ use crate::{
 use smithay::wayland::selection::SelectionTarget;
 use super::HeldClipboard;
 use super::{
-    signal_group, KeyScript, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL,
+    signal_group, DragRest, DragScript, KeyScript, DRAG_STEP, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL,
 };
 
 impl State {
@@ -247,7 +247,7 @@ impl State {
             }
         }
         // A run of Alt+Tab lasts until something else is done; the keyboard ends it for keys.
-        if matches!(op, Operation::Click { .. } | Operation::Drag { .. } | Operation::Scroll { .. }) {
+        if matches!(op, Operation::Click { .. } | Operation::PointerDown { .. } | Operation::Drag { .. } | Operation::Scroll { .. }) {
             self.end_window_cycle();
         }
         let result = match op {
@@ -295,6 +295,21 @@ impl State {
                     }
                     Err(error) => {
                         self.record_wm_span(&format!("wm:{span}"), span, error.to_string(), start_ms, 0, false);
+                        Err(error)
+                    }
+                }
+            }
+            Operation::Drag { x1, y1, x2, y2, window_id, steps, button, modifiers } => {
+                let start_ms = now_ms();
+                match self.begin_drag(x1, y1, x2, y2, window_id, steps, button, modifiers) {
+                    // The desktop took the press itself; there is nothing to drag.
+                    Ok(Err(done)) => Ok(done),
+                    Ok(Ok(rest)) => {
+                        self.drags.push_back(DragScript { id, response, start_ms, started: Instant::now(), sent: 0, rest });
+                        return;
+                    }
+                    Err(error) => {
+                        self.record_wm_span("wm:drag", "drag", error.to_string(), start_ms, 0, false);
                         Err(error)
                     }
                 }
@@ -393,129 +408,31 @@ impl State {
                 if !(1..=64).contains(&count) {
                     return Err("click count must be between 1 and 64".into());
                 }
-                // 1. Command Palette overlay captures clicks when open
-                if window_id.is_none() && self.palette.open {
-                    if let Some(maybe_action) = self.palette.handle_click(x, y) {
-                        self.frame_changed();
-                        if let Some(act) = maybe_action {
-                            return self.execute_palette_action(act);
-                        }
-                        return Ok(json!({ "x": x, "y": y, "palette": self.palette.open }));
-                    }
-                }
-                // 2. Top status bar
-                if window_id.is_none() && self.has_workspace_chrome() && y < f64::from(TOP_BAR_HEIGHT) {
-                    if let Some(item) = self.toolbar().into_iter().find(|it| {
-                        x >= f64::from(it.x)
-                            && x < f64::from(it.x + it.width)
-                            && y >= f64::from(it.y)
-                            && y < f64::from(it.y + it.height)
-                    }) {
-                        return self.handle_toolbar_action(&item.id);
-                    }
-                    return Ok(json!({ "x": x, "y": y, "toolbar": true }));
-                }
-                // 3. System Timeline drawer overlay
-                if self.drawer.is_open() {
-                    if window_id == Some(NATIVE_DRAWER_ID) {
-                        let spans = self.all_live_spans();
-                        self.drawer.handle_click(x, y, &spans);
-                        self.frame_changed();
-                        return Ok(json!({ "x": x, "y": y, "drawer": self.drawer.tab.map(|t| t.as_str()) }));
-                    }
-                    let dr = self.drawer_rect();
-                    if window_id.is_none() && dr.contains(x, y) {
-                        let spans = self.all_live_spans();
-                        self.drawer.handle_click(x - f64::from(dr.x), y - f64::from(dr.y), &spans);
-                        self.frame_changed();
-                        return Ok(json!({ "x": x, "y": y, "drawer": self.drawer.tab.map(|t| t.as_str()) }));
-                    }
-                }
-                // 4. Rows: a click in the overview, and an empty row's buttons
-                if window_id.is_none() && self.has_workspace_chrome() {
-                    let bands = self.visible_row_bands();
-                    for band in &bands {
-                        if !band.content.contains(x, y) {
-                            continue;
-                        }
-                        // The overview is for finding a window and going to it: clicking a row
-                        // shows it alone at full size, on the window that was clicked.
-                        if self.overview {
-                            let clicked = self
-                                .windows
-                                .iter()
-                                .rev()
-                                .find(|w| w.workspace == band.workspace_id && self.mapped(&w.surface) && w.shown.contains(x, y))
-                                .map(|w| w.id);
-                            self.overview = false;
-                            match clicked {
-                                Some(id) => self.go_to_window(id),
-                                None => self.switch_workspace(band.workspace_id),
-                            }
-                            return Ok(json!({ "focusedRow": band.workspace_id, "overview": false, "window": clicked }));
-                        }
-                        if band.window_count == 0 {
-                            let btns = crate::rows::empty_state_buttons(band.content);
-                            if btns.launcher.contains(x, y) {
-                                self.open_palette();
-                                self.frame_changed();
-                                return Ok(json!({ "palette": true }));
-                            }
-                            if btns.terminal.contains(x, y) {
-                                return self.execute_palette_action(crate::palette::PaletteAction::SpawnTerminal);
-                            }
-                        }
-                    }
-                }
-                let (wx, wy) = self.resolve_point(window_id, x, y)?;
-                self.last_click = Some(Click {
-                    x: wx,
-                    y: wy,
-                    actor: self.last_actor.unwrap_or(Actor::Agent),
-                    seq: self.last_click.map_or(1, |click| click.seq + 1),
-                });
+                self.resolve_point(window_id, x, y)?;
                 self.hold_modifiers(&modifiers, true)?;
-                self.click(wx, wy, button, count);
-                self.hold_modifiers(&modifiers, false)?;
-                if let Some(wid) = self.focused {
-                    if let Some(ws) = self
-                        .windows
-                        .iter()
-                        .find(|w| w.id == wid && !w.meta.docked)
-                        .map(|w| w.workspace)
-                    {
-                        if self.active_workspace != ws {
-                            self.active_workspace = ws;
-                            self.frame_changed();
-                        }
+                let mut done = None;
+                for _ in 0..count {
+                    done = self.pointer_down(x, y, window_id, button)?;
+                    self.pointer_up(x, y, window_id, button)?;
+                    // The desktop acts on a click once, however many times it was pressed.
+                    if done.is_some() {
+                        break;
                     }
-                    self.pending_input.insert(wid, (now_ms(), Instant::now(), "click"));
                 }
-                return Ok(json!({ "x": wx, "y": wy, "focusedWindowId": self.focused }));
+                self.hold_modifiers(&modifiers, false)?;
+                let (wx, wy) = self.resolve_point(window_id, x, y)?;
+                return Ok(done.unwrap_or_else(|| json!({ "x": wx, "y": wy, "focusedWindowId": self.focused })));
             }
+            Operation::PointerDown { x, y, button } => {
+                if let Some(done) = self.pointer_down(x, y, None, button)? {
+                    return Ok(done);
+                }
+            }
+            Operation::PointerUp { x, y, button } => self.pointer_up(x, y, None, button)?,
             Operation::Move { x, y, window_id } => {
                 let (wx, wy) = self.resolve_point(window_id, x, y)?;
                 self.move_pointer(wx, wy);
                 return Ok(json!({ "x": wx, "y": wy }));
-            }
-            Operation::Drag {
-                x1,
-                y1,
-                x2,
-                y2,
-                window_id,
-                steps,
-                button,
-                modifiers,
-            } => {
-                if !(1..=1024).contains(&steps) {
-                    return Err("drag steps must be between 1 and 1024".into());
-                }
-                let from = self.resolve_point(window_id, x1, y1)?;
-                let to = self.resolve_point(window_id, x2, y2)?;
-                self.hold_modifiers(&modifiers, true)?;
-                self.drag(from, to, steps, button);
-                self.hold_modifiers(&modifiers, false)?;
             }
             Operation::Scroll {
                 x,
@@ -614,11 +531,204 @@ impl State {
             | Operation::ClipboardGet
             | Operation::Shutdown
             | Operation::Type { .. }
+            | Operation::Drag { .. }
             | Operation::Key { .. } => {
                 unreachable!()
             }
         }
         Ok(json!({}))
+    }
+
+    /// A mouse button going down, from anyone: half of an agent's click or drag, or a person
+    /// pressing it in a viewer. The desktop's own controls act on the press and keep it;
+    /// anything else goes to the window under the pointer. Returns what the desktop did, if
+    /// it kept the press.
+    fn pointer_down(&mut self, x: f64, y: f64, window_id: Option<u64>, button: Button) -> crate::Result<Option<Value>> {
+        if let Some(done) = self.desktop_click(x, y, window_id)? {
+            self.kept_buttons.insert(button);
+            return Ok(Some(done));
+        }
+        let (wx, wy) = self.resolve_point(window_id, x, y)?;
+        self.last_click = Some(Click {
+            x: wx,
+            y: wy,
+            actor: self.last_actor.unwrap_or(Actor::Agent),
+            seq: self.last_click.map_or(1, |click| click.seq + 1),
+        });
+        self.press(wx, wy, button);
+        Ok(None)
+    }
+
+    /// The button coming back up. The release of a press the desktop kept is kept too.
+    fn pointer_up(&mut self, x: f64, y: f64, window_id: Option<u64>, button: Button) -> crate::Result<()> {
+        if self.kept_buttons.remove(&button) {
+            return Ok(());
+        }
+        let (wx, wy) = self.resolve_point(window_id, x, y)?;
+        self.release(wx, wy, button);
+        if let Some(wid) = self.focused {
+            let row = self.windows.iter().find(|w| w.id == wid && !w.meta.docked).map(|w| w.workspace);
+            if row.is_some_and(|row| row != self.active_workspace) {
+                self.active_workspace = row.unwrap();
+                self.frame_changed();
+            }
+        }
+        self.note_input_to_focused("click");
+        Ok(())
+    }
+
+    /// A press on one of the desktop's own controls: the Menu, the bar, the timeline, the
+    /// overview, an empty row's buttons. `None` when the point belongs to a window.
+    fn desktop_click(&mut self, x: f64, y: f64, window_id: Option<u64>) -> crate::Result<Option<Value>> {
+        // 1. Command Palette overlay captures clicks when open
+        if window_id.is_none() && self.palette.open {
+            if let Some(maybe_action) = self.palette.handle_click(x, y) {
+                self.frame_changed();
+                if let Some(act) = maybe_action {
+                    return self.execute_palette_action(act).map(Some);
+                }
+                return Ok(Some(json!({ "x": x, "y": y, "palette": self.palette.open })));
+            }
+        }
+        // 2. Top status bar
+        if window_id.is_none() && self.has_workspace_chrome() && y < f64::from(TOP_BAR_HEIGHT) {
+            if let Some(item) = self.toolbar().into_iter().find(|it| {
+                x >= f64::from(it.x)
+                    && x < f64::from(it.x + it.width)
+                    && y >= f64::from(it.y)
+                    && y < f64::from(it.y + it.height)
+            }) {
+                return self.handle_toolbar_action(&item.id).map(Some);
+            }
+            return Ok(Some(json!({ "x": x, "y": y, "toolbar": true })));
+        }
+        // 3. System Timeline drawer overlay
+        if self.drawer.is_open() {
+            if window_id == Some(NATIVE_DRAWER_ID) {
+                let spans = self.all_live_spans();
+                self.drawer.handle_click(x, y, &spans);
+                self.frame_changed();
+                return Ok(Some(json!({ "x": x, "y": y, "drawer": self.drawer.tab.map(|t| t.as_str()) })));
+            }
+            let dr = self.drawer_rect();
+            if window_id.is_none() && dr.contains(x, y) {
+                let spans = self.all_live_spans();
+                self.drawer.handle_click(x - f64::from(dr.x), y - f64::from(dr.y), &spans);
+                self.frame_changed();
+                return Ok(Some(json!({ "x": x, "y": y, "drawer": self.drawer.tab.map(|t| t.as_str()) })));
+            }
+        }
+        // 4. Rows: a click in the overview, and an empty row's buttons
+        if window_id.is_none() && self.has_workspace_chrome() {
+            let bands = self.visible_row_bands();
+            for band in &bands {
+                if !band.content.contains(x, y) {
+                    continue;
+                }
+                // The overview is for finding a window and going to it: clicking a row
+                // shows it alone at full size, on the window that was clicked.
+                if self.overview {
+                    let clicked = self
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| w.workspace == band.workspace_id && self.mapped(&w.surface) && w.shown.contains(x, y))
+                        .map(|w| w.id);
+                    self.overview = false;
+                    match clicked {
+                        Some(id) => self.go_to_window(id),
+                        None => self.switch_workspace(band.workspace_id),
+                    }
+                    return Ok(Some(json!({ "focusedRow": band.workspace_id, "overview": false, "window": clicked })));
+                }
+                if band.window_count == 0 {
+                    let btns = crate::rows::empty_state_buttons(band.content);
+                    if btns.launcher.contains(x, y) {
+                        self.open_palette();
+                        self.frame_changed();
+                        return Ok(Some(json!({ "palette": true })));
+                    }
+                    if btns.terminal.contains(x, y) {
+                        return self.execute_palette_action(crate::palette::PaletteAction::SpawnTerminal).map(Some);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Press the button where a drag starts. The rest of the drag plays out over the next
+    /// moments (`drive_drags`), because the app under the pointer has to answer the press
+    /// before the button comes back up: a file manager starts moving a file only then.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_drag(
+        &mut self,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        window_id: Option<u64>,
+        steps: u16,
+        button: Button,
+        modifiers: Vec<String>,
+    ) -> crate::Result<Result<DragRest, Value>> {
+        if !(1..=1024).contains(&steps) {
+            return Err("drag steps must be between 1 and 1024".into());
+        }
+        let from = self.resolve_point(window_id, x1, y1)?;
+        let to = self.resolve_point(window_id, x2, y2)?;
+        self.hold_modifiers(&modifiers, true)?;
+        if let Some(done) = self.pointer_down(x1, y1, window_id, button)? {
+            self.pointer_up(x2, y2, window_id, button)?;
+            self.hold_modifiers(&modifiers, false)?;
+            return Ok(Err(done));
+        }
+        let path = (1..=steps)
+            .map(|step| {
+                let t = f64::from(step) / f64::from(steps);
+                (from.0 * (1.0 - t) + to.0 * t, from.1 * (1.0 - t) + to.1 * t)
+            })
+            .collect();
+        Ok(Ok(DragRest { path, end: (x2, y2, window_id), button, modifiers }))
+    }
+
+    /// Move each drag in progress as far as it is due, and let go at the end of its path.
+    pub(super) fn drive_drags(&mut self) {
+        let exiting = self.shutdown_started.is_some();
+        while let Some(drag) = self.drags.front_mut() {
+            // One more step than the path has: the release comes a moment after the last move.
+            let due = if exiting { u32::MAX } else { (drag.started.elapsed().as_micros() / DRAG_STEP.as_micros()) as u32 };
+            let moves: Vec<(f64, f64)> = (0..due.saturating_sub(drag.sent)).map_while(|_| drag.rest.path.pop_front()).collect();
+            drag.sent += moves.len() as u32;
+            let finished = drag.rest.path.is_empty() && due > drag.sent;
+            for (x, y) in moves {
+                self.move_pointer(x, y);
+                self.flush_input();
+            }
+            if !finished {
+                return;
+            }
+            let drag = self.drags.pop_front().unwrap();
+            let (x, y, window_id) = drag.rest.end;
+            let result = self
+                .pointer_up(x, y, window_id, drag.rest.button)
+                .and_then(|()| self.hold_modifiers(&drag.rest.modifiers, false).map_err(Into::into));
+            let dur_ms = now_ms().saturating_sub(drag.start_ms);
+            let detail = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+            self.record_wm_span("wm:drag", "drag", detail, drag.start_ms, dur_ms, result.is_ok());
+            let reply = match result {
+                Ok(()) => rpc::success(drag.id, json!({})),
+                Err(error) => rpc::failure(drag.id, error),
+            };
+            let _ = drag.response.send(Reply::Value(reply));
+        }
+    }
+
+    /// Time until a drag in progress is due its next step.
+    fn next_drag_due(&self) -> Duration {
+        self.drags.front().map_or(Duration::MAX, |drag| {
+            (DRAG_STEP * (drag.sent + 1)).saturating_sub(drag.started.elapsed())
+        })
     }
 
     /// `type` and `key` become timed keystrokes, like a person's. The keyboard decides what
@@ -728,7 +838,7 @@ impl State {
         } else {
             Duration::MAX
         };
-        due = due.min(self.next_key_due());
+        due = due.min(self.next_key_due()).min(self.next_drag_due());
         // A waiter can't settle before the latest frame is published; the viewer refresh above
         // already wakes the loop for that.
         let published = self.viewer.is_none() || self.published_seq == self.frame_seq;
@@ -751,6 +861,7 @@ impl State {
 
     pub(crate) fn tick(&mut self) {
         self.drive_keys();
+        self.drive_drags();
         let now = Instant::now();
         let quiet_for = now.duration_since(self.last_commit);
         // What screenshots show: the published frame, or with no viewer, the state itself.
@@ -791,7 +902,7 @@ fn op_span_name(op: &Operation) -> Option<(&'static str, &'static str)> {
     match op {
         Operation::Spawn { .. } => Some(("wm:spawn", "spawn")),
         Operation::Click { .. } => Some(("wm:click", "click")),
-        Operation::Drag { .. } => Some(("wm:drag", "drag")),
+        Operation::PointerDown { .. } => Some(("wm:click", "press")),
         Operation::Scroll { .. } => Some(("wm:scroll", "scroll")),
         Operation::Type { .. } => Some(("wm:type", "type")),
         Operation::Key { .. } => Some(("wm:key", "key")),

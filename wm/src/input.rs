@@ -27,7 +27,7 @@ const SHIFT: u32 = 42;
 const ALT: u32 = 56;
 const SUPER: u32 = 125;
 
-#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Button {
     #[default]
@@ -111,27 +111,16 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn click(&mut self, x: f64, y: f64, button: Button, count: u16) {
+    /// Press a button at a point, giving the window there the keyboard first.
+    pub(crate) fn press(&mut self, x: f64, y: f64, button: Button) {
         self.begin_press(x, y);
-        for _ in 0..count {
-            self.pointer_button(button, ButtonState::Pressed);
-            self.pointer_button(button, ButtonState::Released);
-        }
-        self.move_pointer(x, y);
+        self.pointer_button(button, ButtonState::Pressed);
     }
 
-    pub(crate) fn drag(&mut self, from: (f64, f64), to: (f64, f64), steps: u16, button: Button) {
-        self.begin_press(from.0, from.1);
-        self.pointer_button(button, ButtonState::Pressed);
-        for step in 1..=steps {
-            let fraction = f64::from(step) / f64::from(steps);
-            self.move_pointer(
-                from.0 * (1.0 - fraction) + to.0 * fraction,
-                from.1 * (1.0 - fraction) + to.1 * fraction,
-            );
-        }
+    pub(crate) fn release(&mut self, x: f64, y: f64, button: Button) {
+        self.move_pointer(x, y);
         self.pointer_button(button, ButtonState::Released);
-        self.move_pointer(to.0, to.1);
+        self.move_pointer(x, y);
     }
 
     pub(crate) fn scroll(&mut self, x: f64, y: f64, dx: f64, dy: f64) {

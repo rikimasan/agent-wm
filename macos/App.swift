@@ -2,7 +2,7 @@ import AppKit
 
 // agent-wm-view for macOS: a window onto an agent-wm screen, nothing more.
 // It shows the composed frame agent-wm renders and forwards input exactly like the Linux
-// `agent-wm-view` (wm/src/bin/agent-wm-view.rs): pointer as click/drag/scroll in screen
+// `agent-wm-view` (wm/src/bin/agent-wm-view.rs): pointer as moves, button presses and releases, and scrolls in screen
 // coordinates, keyboard as raw evdev key presses/releases. All UI (menus, toolbar, focus,
 // shortcuts) belongs to agent-wm, so humans see and do the same thing on every platform.
 
@@ -11,7 +11,6 @@ import AppKit
 final class ScreenView: NSView {
     private let actions: ActionClient
     private var screenSize: (w: Int, h: Int)?
-    private var downAt: (point: NSPoint, button: String)?
 
     init(actions: ActionClient) {
         self.actions = actions
@@ -48,32 +47,35 @@ final class ScreenView: NSView {
         return (Double(p.x / bounds.width) * Double(s.w), Double(p.y / bounds.height) * Double(s.h))
     }
 
-    private func press(_ event: NSEvent, button: String) {
-        window?.makeFirstResponder(self)
-        downAt = (convert(event.locationInWindow, from: nil), button)
+    /// A button goes down and comes back up as two events, exactly as the mouse sent them; what
+    /// they add up to (a click, a double click, a drag) is for agent-wm and its apps to decide.
+    private func button(_ event: NSEvent, _ name: String, down: Bool) {
+        if down { window?.makeFirstResponder(self) }
+        guard let (x, y) = screenPoint(event) else { return }
+        actions.send(["op": down ? "pointer_down" : "pointer_up", "x": x, "y": y, "button": name])
     }
 
-    /// Same rule as the Linux viewer: a left-button move over 8 points is a drag, anything else a click.
-    private func release(_ event: NSEvent, button: String) {
-        guard let down = downAt, down.button == button else { return }
-        downAt = nil
-        let up = convert(event.locationInWindow, from: nil)
-        guard let (x2, y2) = screenPoint(event), let s = screenSize else { return }
-        if button == "left" && hypot(up.x - down.point.x, up.y - down.point.y) > 8 {
-            let x1 = Double(down.point.x / bounds.width) * Double(s.w)
-            let y1 = Double(down.point.y / bounds.height) * Double(s.h)
-            actions.send(["op": "drag", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "button": "left"])
-        } else {
-            actions.send(["op": "click", "x": x2, "y": y2, "button": button])
-        }
+    private func moved(_ event: NSEvent) {
+        guard let (x, y) = screenPoint(event) else { return }
+        actions.sendMove(x: x, y: y)
     }
 
-    override func mouseDown(with event: NSEvent) { press(event, button: "left") }
-    override func mouseUp(with event: NSEvent) { release(event, button: "left") }
-    override func rightMouseDown(with event: NSEvent) { press(event, button: "right") }
-    override func rightMouseUp(with event: NSEvent) { release(event, button: "right") }
-    override func otherMouseDown(with event: NSEvent) { press(event, button: "middle") }
-    override func otherMouseUp(with event: NSEvent) { release(event, button: "middle") }
+    /// AppKit reports plain mouse movement only to the key window: a viewer that is merely being
+    /// watched does not move a pointer an agent may be using.
+    override func viewDidMoveToWindow() {
+        window?.acceptsMouseMovedEvents = true
+    }
+
+    override func mouseDown(with event: NSEvent) { button(event, "left", down: true) }
+    override func mouseUp(with event: NSEvent) { button(event, "left", down: false) }
+    override func rightMouseDown(with event: NSEvent) { button(event, "right", down: true) }
+    override func rightMouseUp(with event: NSEvent) { button(event, "right", down: false) }
+    override func otherMouseDown(with event: NSEvent) { button(event, "middle", down: true) }
+    override func otherMouseUp(with event: NSEvent) { button(event, "middle", down: false) }
+    override func mouseMoved(with event: NSEvent) { moved(event) }
+    override func mouseDragged(with event: NSEvent) { moved(event) }
+    override func rightMouseDragged(with event: NSEvent) { moved(event) }
+    override func otherMouseDragged(with event: NSEvent) { moved(event) }
 
     override func scrollWheel(with event: NSEvent) {
         guard let (x, y) = screenPoint(event) else { return }

@@ -208,6 +208,30 @@ pub(super) struct KeyScript {
     pub(super) payload: Value,
 }
 
+/// How long between the steps of an agent's drag: about a display frame, as a hand-moved
+/// mouse reports.
+pub(super) const DRAG_STEP: Duration = Duration::from_millis(8);
+
+/// An agent's drag in progress: the button is down, and the pointer still has `path` to cover.
+pub(super) struct DragScript {
+    pub(super) id: Value,
+    pub(super) response: ReplySender,
+    pub(super) start_ms: u64,
+    pub(super) started: Instant,
+    /// Steps of the path already taken.
+    pub(super) sent: u32,
+    pub(super) rest: DragRest,
+}
+
+/// What is left of a drag once its button is down.
+pub(super) struct DragRest {
+    pub(super) path: std::collections::VecDeque<(f64, f64)>,
+    /// Where the button comes up, as the request gave it.
+    pub(super) end: (f64, f64, Option<u64>),
+    pub(super) button: crate::input::Button,
+    pub(super) modifiers: Vec<String>,
+}
+
 pub(crate) struct State {
     pub(super) display: DisplayHandle,
     pub(super) compositor: CompositorState,
@@ -242,6 +266,9 @@ pub(crate) struct State {
     pub(super) waiters: Vec<Settle>,
     /// Keys whose press the desktop kept, so their release is kept from the apps too.
     pub(super) kept_keys: std::collections::HashSet<u32>,
+    /// Buttons whose press the desktop kept.
+    pub(super) kept_buttons: std::collections::HashSet<crate::input::Button>,
+    pub(super) drags: std::collections::VecDeque<DragScript>,
     pub(super) key_scripts: std::collections::VecDeque<KeyScript>,
     pub(super) viewer: Option<Viewer>,
     pub(super) cursor: Option<Cursor>,
@@ -387,6 +414,8 @@ impl State {
             published_seq: 0,
             waiters: Vec::new(),
             kept_keys: Default::default(),
+            kept_buttons: Default::default(),
+            drags: Default::default(),
             key_scripts: Default::default(),
             viewer,
             cursor: None,

@@ -4,7 +4,7 @@ import Foundation
 // The agent-wm viewer protocol, exactly as the Linux `agent-wm-view` uses it:
 //   GET  /stream       framed change notices (8-byte header: type at [0], LE u32 length at [4..8])
 //   GET  /frame.rgba   the composed screen (X-Width / X-Height headers, RGBA body)
-//   POST /act          input: click / drag / scroll / raw_key, with "actor": "human"
+//   POST /act          input: move / pointer_down / pointer_up / scroll / raw_key, with "actor": "human"
 // Every request carries `Authorization: Bearer $AGENT_WM_TOKEN`.
 // The viewer draws nothing of its own; everything on screen comes from agent-wm.
 
@@ -124,15 +124,43 @@ final class ActionClient: @unchecked Sendable {
         self.port = port
     }
 
-    func send(_ op: [String: Any]) {
-        var payload = op
-        payload["actor"] = "human"
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    private var pendingMove: Data?
+
+    /// Pointer moves arrive faster than they are worth sending: only the newest one waiting goes.
+    func sendMove(x: Double, y: Double) {
+        guard let body = encode(["op": "move", "x": x, "y": y]) else { return }
         queue.async { [self] in
-            if let err = post(body: body) {
-                fputs("agent-wm-view: \(op["op"] ?? "?") failed: \(err)\n", stderr)
+            let idle = pendingMove == nil
+            pendingMove = body
+            guard idle else { return }
+            queue.async { [self] in
+                guard let move = pendingMove else { return }
+                pendingMove = nil
+                report("move", post(body: move))
             }
         }
+    }
+
+    func send(_ op: [String: Any]) {
+        guard let body = encode(op) else { return }
+        queue.async { [self] in
+            // Keep the order things happened in: a move still waiting goes first.
+            if let move = pendingMove {
+                pendingMove = nil
+                report("move", post(body: move))
+            }
+            report(op["op"] as? String ?? "?", post(body: body))
+        }
+    }
+
+    private func encode(_ op: [String: Any]) -> Data? {
+        var payload = op
+        payload["actor"] = "human"
+        return try? JSONSerialization.data(withJSONObject: payload)
+    }
+
+    private func report(_ op: String, _ error: String?) {
+        if let error { fputs("agent-wm-view: \(op) failed: \(error)\n", stderr) }
     }
 
     /// Returns nil on success, else a description. Retries once on a stale keep-alive socket.

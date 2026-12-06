@@ -258,7 +258,10 @@ struct AppState {
     // Pointer state
     ptr_x: f64,
     ptr_y: f64,
-    down_pos: Option<(f64, f64, u32)>,
+    ptr_moved: bool,
+    buttons_down: u32,
+    /// Whether this window has the keyboard, i.e. is the one being used.
+    focused: bool,
     scroll_dx: f64,
     scroll_dy: f64,
 
@@ -556,45 +559,31 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
             } => {
                 state.ptr_x = surface_x;
                 state.ptr_y = surface_y;
+                state.ptr_moved = true;
             }
+            // A button goes down and comes back up as two events, exactly as the mouse sent
+            // them; what they add up to (a click, a double click, a drag) is for agent-wm and
+            // its apps to decide.
             wl_pointer::Event::Button {
                 button,
                 state: WEnum::Value(btn_state),
                 ..
-            } => match btn_state {
-                wl_pointer::ButtonState::Pressed => {
-                    state.down_pos = Some((state.ptr_x, state.ptr_y, button));
-                }
-                wl_pointer::ButtonState::Released => {
-                    let btn_name = match button {
+            } => {
+                let pressed = matches!(btn_state, wl_pointer::ButtonState::Pressed);
+                state.buttons_down = if pressed { state.buttons_down + 1 } else { state.buttons_down.saturating_sub(1) };
+                let (x, y) = state.map_coords(state.ptr_x, state.ptr_y);
+                state.ptr_moved = false;
+                let _ = state.act_tx.send(json!({
+                    "op": if pressed { "pointer_down" } else { "pointer_up" },
+                    "x": x, "y": y,
+                    "button": match button {
                         BTN_RIGHT => "right",
                         BTN_MIDDLE => "middle",
                         _ => "left",
-                    };
-                    if let Some((dx0, dy0, down_btn)) = state.down_pos.take() {
-                        let dist = ((state.ptr_x - dx0).powi(2) + (state.ptr_y - dy0).powi(2)).sqrt();
-                        if down_btn == BTN_LEFT && dist > 8.0 {
-                            let (x1, y1) = state.map_coords(dx0, dy0);
-                            let (x2, y2) = state.map_coords(state.ptr_x, state.ptr_y);
-                            let _ = state.act_tx.send(json!({
-                                "op": "drag",
-                                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
-                                "button": "left",
-                                "actor": "human",
-                            }));
-                        } else {
-                            let (x, y) = state.map_coords(state.ptr_x, state.ptr_y);
-                            let _ = state.act_tx.send(json!({
-                                "op": "click",
-                                "x": x, "y": y,
-                                "button": btn_name,
-                                "actor": "human",
-                            }));
-                        }
-                    }
-                }
-                _ => {}
-            },
+                    },
+                    "actor": "human",
+                }));
+            }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
@@ -605,6 +594,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 _ => {}
             },
             wl_pointer::Event::Frame => {
+                // The pointer moves in agent-wm while this window is the one being used, so
+                // hovering and dragging feel live; a window that is only being watched does
+                // not move a pointer an agent may be using.
+                if std::mem::take(&mut state.ptr_moved) && (state.focused || state.buttons_down > 0) {
+                    let (x, y) = state.map_coords(state.ptr_x, state.ptr_y);
+                    let _ = state.act_tx.send(json!({ "op": "move", "x": x, "y": y, "actor": "human" }));
+                }
                 if state.scroll_dx != 0.0 || state.scroll_dy != 0.0 {
                     let (x, y) = state.map_coords(state.ptr_x, state.ptr_y);
                     let _ = state.act_tx.send(json!({
@@ -631,6 +627,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_keyboard::Event::Enter { .. } => state.focused = true,
+            wl_keyboard::Event::Leave { .. } => state.focused = false,
+            _ => {}
+        }
         if let wl_keyboard::Event::Key {
             key,
             state: WEnum::Value(ks),
@@ -692,8 +693,18 @@ fn main() {
     thread::Builder::new()
         .name("agent-wm-view-act".into())
         .spawn(move || {
-            for payload in act_rx {
+            let is_move = |payload: &Value| payload["op"] == "move";
+            let mut next = act_rx.recv().ok();
+            while let Some(payload) = next.take() {
+                // Only the newest of a run of pointer moves matters.
+                next = act_rx.try_recv().ok();
+                if is_move(&payload) && next.as_ref().is_some_and(is_move) {
+                    continue;
+                }
                 post_act(&act_host, port, &payload);
+                if next.is_none() {
+                    next = act_rx.recv().ok();
+                }
             }
         })
         .expect("spawn act thread");
@@ -728,7 +739,9 @@ fn main() {
         exit: false,
         ptr_x: 0.0,
         ptr_y: 0.0,
-        down_pos: None,
+        ptr_moved: false,
+        buttons_down: 0,
+        focused: false,
         scroll_dx: 0.0,
         scroll_dy: 0.0,
         act_tx,
