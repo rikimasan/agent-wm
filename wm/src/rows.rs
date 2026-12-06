@@ -25,6 +25,32 @@ const TEXT_PRI: [u8; 4] = [0xf0, 0xf6, 0xfc, 0xff];
 const TEXT_SEC: [u8; 4] = [0xb8, 0xc4, 0xd6, 0xff];
 const TEXT_MUTED: [u8; 4] = [0x8b, 0x9b, 0xb4, 0xff];
 
+/// Width of the marker at a row's edge that counts the windows beyond it.
+const MORE_WIDTH: i32 = 40;
+
+/// How many of a row's windows (`(x, width)` each) lie mostly beyond its left and right edges.
+/// A window with at least half in view shows itself and is not counted.
+fn hidden_each_side(windows: impl Iterator<Item = (i32, i32)>, left: i32, right: i32) -> (usize, usize) {
+    windows.fold((0, 0), |(l, r), (x, width)| {
+        let centre = x + width / 2;
+        (l + usize::from(centre < left), r + usize::from(centre > right))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_windows_mostly_beyond_each_edge() {
+        // A row 10..1430 wide: two windows scrolled off to the left, two in view, one mostly
+        // off to the right and one wholly off.
+        let windows = [(-1418, 706), (-704, 706), (10, 706), (724, 706), (1200, 706), (2152, 706)];
+        assert_eq!(hidden_each_side(windows.into_iter(), 10, 1430), (2, 2));
+        assert_eq!(hidden_each_side([(10, 706), (724, 706)].into_iter(), 10, 1430), (0, 0));
+    }
+}
+
 pub(crate) struct EmptyStateButtons {
     pub launcher: Rect,
     pub terminal: Rect,
@@ -234,6 +260,7 @@ pub(crate) fn paint_rows_view(
         // Paint live Wayland windows along this row's horizontal strip (clipped cleanly to `band.content`)
         let clip_l = band.content.x;
         let clip_r = band.content.x + band.content.width;
+        let (hidden_left, hidden_right) = hidden_each_side(row_wins.iter().map(|w| (w.x, w.width)), clip_l, clip_r);
         for win in &row_wins {
             if win.focused {
                 focused_title = win
@@ -291,6 +318,20 @@ pub(crate) fn paint_rows_view(
                     band.content,
                 );
             }
+        }
+        // Say on which side the row continues, and by how many windows.
+        let mid = band.content.y + band.content.height / 2;
+        for (count, label, x) in [
+            (hidden_left, format!("\u{2039} {hidden_left}"), clip_l + 4),
+            (hidden_right, format!("{hidden_right} \u{203a}"), clip_r - 4 - MORE_WIDTH),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let pill = Rect { x, y: mid - 15, width: MORE_WIDTH, height: 30 };
+            draw_rounded_card(&mut frame, pill, 8, PILL_ACTIVE_BG, FOCUS_HUMAN);
+            let lw = text.measure_bold(&label, 14.0);
+            text.draw_bold(&mut frame, pill.x + (pill.width - lw) / 2, pill.y + 6, &label, 14.0, pill.width - 4, TEXT_PRI);
         }
     }
 
