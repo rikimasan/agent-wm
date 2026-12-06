@@ -94,6 +94,8 @@ pub(super) struct Window {
     /// Where it appears on screen: `rect`, except in a row drawn smaller than its windows.
     pub(super) shown: Rect,
     pub(super) surface_rev: u64,
+    /// How much of the window's picture is out of date since it was last drawn.
+    pub(super) stale: Stale,
     pub(super) meta: WindowMeta,
     pub(super) pid: Option<u32>,
     pub(super) workspace: u32,
@@ -143,6 +145,50 @@ pub(crate) struct WindowInfo {
     /// In a row that is not on screen; its position is where it last was shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) off_screen: bool,
+}
+
+/// How much of a window's picture needs drawing again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Stale {
+    /// Nothing in the window itself (a menu of it changed, say).
+    #[default]
+    Nothing,
+    /// These rectangles, in the window's own coordinates.
+    Parts(Vec<Rect>),
+    All,
+}
+
+impl Stale {
+    /// More rectangles than this are not worth telling apart: one around them all stands in.
+    const MOST_PARTS: usize = 16;
+
+    pub(super) fn and(self, more: Stale) -> Stale {
+        match (self, more) {
+            (Stale::All, _) | (_, Stale::All) => Stale::All,
+            (Stale::Nothing, other) | (other, Stale::Nothing) => other,
+            (Stale::Parts(mut parts), Stale::Parts(more)) => {
+                for part in more {
+                    // An app often reports the same area again, or one inside another.
+                    if !parts.iter().any(|known| known.holds(part)) {
+                        parts.retain(|known| !part.holds(*known));
+                        parts.push(part);
+                    }
+                }
+                if parts.len() > Self::MOST_PARTS {
+                    parts = vec![Rect::around(&parts)];
+                }
+                Stale::Parts(parts)
+            }
+        }
+    }
+}
+
+impl Window {
+    /// The window, or something of it, looks different now.
+    pub(super) fn changed(&mut self, stale: Stale) {
+        self.surface_rev = self.surface_rev.saturating_add(1);
+        self.stale = std::mem::take(&mut self.stale).and(stale);
+    }
 }
 
 pub(super) struct SurfacePixels {
@@ -256,6 +302,8 @@ pub(crate) struct State {
     pub(super) next_window_id: u64,
     pub(super) pending_spawns: Vec<PendingSpawn>,
     pub(super) surface_cache: HashMap<u64, SurfaceTexture>,
+    /// Where each window's surfaces lay when its picture was last drawn.
+    pub(super) drawn_layouts: HashMap<u64, Vec<(ObjectId, Rect)>>,
     /// The layer beneath the windows, with what it was painted from.
     pub(super) base_layer: Option<(String, SurfaceTexture)>,
     /// Counts the desktop's own textures, so each new one is told apart from the last.
@@ -415,6 +463,7 @@ impl State {
             next_window_id: 1,
             pending_spawns: Vec::new(),
             surface_cache: HashMap::new(),
+            drawn_layouts: HashMap::new(),
             base_layer: None,
             chrome_rev: 0,
             marker_textures: HashMap::new(),

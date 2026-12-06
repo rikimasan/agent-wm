@@ -13,7 +13,7 @@ use smithay::{
 
 use crate::{layout::Rect, rpc::Actor};
 
-const BACKGROUND: [u8; 4] = [0x11, 0x13, 0x18, 0xff];
+pub(crate) const BACKGROUND: [u8; 4] = [0x11, 0x13, 0x18, 0xff];
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
 
 pub(crate) fn valid_size(width: u32, height: u32) -> bool {
@@ -67,6 +67,51 @@ impl Pixels {
         })
         .ok()
         .flatten()
+    }
+
+    /// Take the pixels inside `rect` (buffer pixels) from `buffer`, which holds the same image
+    /// as this except there. Gives the part taken (`rect` within the image), or nothing, with
+    /// nothing changed, when the buffer is another size or format, or cannot be read.
+    pub(crate) fn update_from(&mut self, buffer: &WlBuffer, rect: Rect) -> Option<Rect> {
+        with_buffer_contents(buffer, |pool, len, data| {
+            if (data.width, data.height) != (self.size.w, self.size.h) {
+                return None;
+            }
+            let opaque = match data.format {
+                wl_shm::Format::Argb8888 => false,
+                wl_shm::Format::Xrgb8888 => true,
+                _ => return None,
+            };
+            let (width, height) = (data.width as usize, data.height as usize);
+            let (Ok(offset), Ok(stride)) = (usize::try_from(data.offset), usize::try_from(data.stride)) else {
+                return None;
+            };
+            let fits = (height - 1).checked_mul(stride).and_then(|rows| rows.checked_add(offset)?.checked_add(width * 4));
+            if stride < width * 4 || fits.is_none_or(|end| end > len) {
+                return None;
+            }
+            let x0 = rect.x.clamp(0, data.width) as usize;
+            let y0 = rect.y.clamp(0, data.height) as usize;
+            let x1 = rect.x.saturating_add(rect.width).clamp(x0 as i32, data.width) as usize;
+            let y1 = rect.y.saturating_add(rect.height).clamp(y0 as i32, data.height) as usize;
+            for y in y0..y1 {
+                let dest = &mut self.rgba[(y * width + x0) * 4..(y * width + x1) * 4];
+                // As in `copy_from`: copy out of the client's memory without a reference to it.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pool.add(offset + y * stride + x0 * 4), dest.as_mut_ptr(), dest.len());
+                }
+                for pixel in dest.chunks_exact_mut(4) {
+                    native_to_rgba(pixel, opaque);
+                }
+            }
+            Some(Rect { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as i32, height: (y1 - y0) as i32 })
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.size == other.size && self.rgba == other.rgba
     }
 
     pub(crate) fn logical_size(&self, scale: i32, transform: Transform) -> Size<i32, Logical> {
@@ -310,7 +355,7 @@ impl Frame {
     }
 
     /// Opaque fill clipped to the frame (like `fill_rect`, without blending).
-    fn set_rect(&mut self, rect: Rect, color: [u8; 4]) {
+    pub(crate) fn set_rect(&mut self, rect: Rect, color: [u8; 4]) {
         let x0 = rect.x.max(0);
         let y0 = rect.y.max(0);
         let x1 = rect.x.saturating_add(rect.width).min(self.width as i32);

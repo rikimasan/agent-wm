@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use smithay::{
     desktop::{PopupKind, PopupManager},
-    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
+    reexports::wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface, Resource},
     utils::{Logical, Point},
     wayland::{
         compositor::{
@@ -25,7 +25,7 @@ use crate::{
     viewer::{Cursor, Scene, SceneLayer},
 };
 
-use super::{add_points, Hit, Layer, State, Window};
+use super::{add_points, Hit, Layer, Stale, State, Window};
 
 impl State {
     pub(super) fn window_origin(surface: &WlSurface) -> Point<i32, Logical> {
@@ -217,6 +217,42 @@ impl State {
         None
     }
 
+    /// Where a window's own surfaces (not its menus) lie in its picture, back to front.
+    fn window_layout(&self, window: &Window) -> Vec<(ObjectId, Rect)> {
+        let (layers, first_popup) = self.layers(window);
+        layers[..first_popup]
+            .iter()
+            .map(|layer| {
+                let pixels = &self.pixels[&layer.surface.id()];
+                let (at, size) = (add_points(layer.origin, pixels.offset), pixels.size());
+                (layer.surface.id(), Rect { x: at.x - window.rect.x, y: at.y - window.rect.y, width: size.w, height: size.h })
+            })
+            .collect()
+    }
+
+    /// What a commit to `surface` makes stale in its window's picture, given the part of the
+    /// surface that were redrawn (its own coordinates) when only parts were.
+    pub(super) fn window_damage(&self, window_id: u64, surface: &WlSurface, redrawn: Option<&[Rect]>) -> Stale {
+        let (Some(parts), Ok(window)) = (redrawn, self.window(window_id)) else {
+            return Stale::All;
+        };
+        match self.window_layout(window).into_iter().find(|(id, _)| *id == surface.id()) {
+            Some((_, at)) => Stale::Parts(parts.iter().map(|part| Rect { x: at.x + part.x, y: at.y + part.y, ..*part }).collect()),
+            None => Stale::All,
+        }
+    }
+
+    /// Draw again the part of a window's picture inside `part`.
+    fn repaint_window(&self, window: &Window, frame: &mut Frame, part: Rect) {
+        frame.set_rect(part, render::BACKGROUND);
+        let (layers, first_popup) = self.layers(window);
+        for layer in &layers[..first_popup] {
+            let pixels = &self.pixels[&layer.surface.id()];
+            let loc = add_points(layer.origin, pixels.offset);
+            frame.draw(&pixels.pixels, (loc.x - window.rect.x, loc.y - window.rect.y).into(), pixels.scale, pixels.transform, Some(part));
+        }
+    }
+
     fn paint(&self, window: Option<&Window>) -> Frame {
         let bounds = window.map_or_else(|| Rect::full(self.size), |window| window.rect);
         let mut frame = Frame::new(bounds.width as u32, bounds.height as u32);
@@ -250,6 +286,7 @@ impl State {
         frame
     }
 
+    /// Bring every window's picture up to date, drawing again only what is stale.
     pub(super) fn sync_surface_cache(&mut self) {
         let mut alive = Vec::with_capacity(self.windows.len());
         let mut stale = Vec::new();
@@ -260,7 +297,7 @@ impl State {
             alive.push(window.id);
             let cached_rev = self.surface_cache.get(&window.id).map(|t| t.rev);
             if cached_rev != Some(window.surface_rev) {
-                stale.push((window.id, window.surface_rev));
+                stale.push(window.id);
             }
         }
         if self.drawer.is_open() {
@@ -271,19 +308,38 @@ impl State {
             }
         }
         self.surface_cache.retain(|id, _| alive.contains(id));
-        for (id, rev) in stale {
-            if let Ok(window) = self.window(id) {
-                let frame = self.paint(Some(window));
-                let (width, height) = (frame.width, frame.height);
-                self.surface_cache.insert(
-                    id,
-                    SurfaceTexture {
-                        width,
-                        height,
-                        rev,
-                        rgba: frame.into_rgba().into(),
-                    },
-                );
+        self.drawn_layouts.retain(|id, _| alive.contains(id));
+        for id in stale {
+            let Ok(window) = self.window(id) else { continue };
+            let (rev, size) = (window.surface_rev, (window.rect.width as u32, window.rect.height as u32));
+            let layout = self.window_layout(window);
+            // A part can be drawn alone only onto the picture as it was, with every surface
+            // still where it was.
+            let known = self.surface_cache.get(&id).filter(|known| {
+                (known.width, known.height) == size && self.drawn_layouts.get(&id) == Some(&layout)
+            });
+            let texture = match (&window.stale, known) {
+                (Stale::Nothing, Some(known)) => SurfaceTexture { rev, changed: Some((known.rev, Vec::new().into())), ..known.clone() },
+                (Stale::Parts(parts), Some(known)) => {
+                    let mut frame = Frame { width: known.width, height: known.height, rgba: known.rgba.to_vec() };
+                    for part in parts {
+                        self.repaint_window(window, &mut frame, *part);
+                    }
+                    if super::wayland::check_damage() && frame.rgba != self.paint(Some(window)).rgba {
+                        eprintln!("agent-wm: damage check: window {id} differs outside {parts:?}");
+                    }
+                    let changed = Some((known.rev, parts.clone().into()));
+                    SurfaceTexture { width: known.width, height: known.height, rev, rgba: frame.into_rgba().into(), changed }
+                }
+                _ => {
+                    let frame = self.paint(Some(window));
+                    SurfaceTexture { width: frame.width, height: frame.height, rev, rgba: frame.into_rgba().into(), changed: None }
+                }
+            };
+            self.surface_cache.insert(id, texture);
+            self.drawn_layouts.insert(id, layout);
+            if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
+                window.stale = Stale::Nothing;
             }
         }
     }
@@ -308,7 +364,7 @@ impl State {
             let rgba = layers::overlay_rgba(self.size.0, self.size.1, |frame| palette.paint(frame, text));
             let rev = content_hash(&rgba);
             if self.menu_texture.as_ref().is_none_or(|texture| texture.rev != rev) {
-                self.menu_texture = Some(SurfaceTexture { width: self.size.0, height: self.size.1, rev, rgba: rgba.into() });
+                self.menu_texture = Some(SurfaceTexture { changed: None, width: self.size.0, height: self.size.1, rev, rgba: rgba.into() });
             }
             list.texture(layers::MENU_TEXTURE, self.menu_texture.as_ref().unwrap(), screen, None);
         } else {
@@ -319,7 +375,7 @@ impl State {
 
     fn next_chrome_texture(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> SurfaceTexture {
         self.chrome_rev += 1;
-        SurfaceTexture { width, height, rev: self.chrome_rev, rgba: rgba.into() }
+        SurfaceTexture { changed: None, width, height, rev: self.chrome_rev, rgba: rgba.into() }
     }
 
     fn rows_layers(&mut self, list: &mut LayerList) {
@@ -353,7 +409,7 @@ impl State {
                 let texture = self.marker_textures.entry(label.clone()).or_insert_with(|| {
                     let at = Rect { x: 0, y: 0, ..pill };
                     let rgba = layers::overlay_rgba(pill.width as u32, pill.height as u32, |frame| rows::paint_marker(frame, at, &label, text));
-                    SurfaceTexture { width: pill.width as u32, height: pill.height as u32, rev: content_hash(label.as_bytes()), rgba: rgba.into() }
+                    SurfaceTexture { changed: None, width: pill.width as u32, height: pill.height as u32, rev: content_hash(label.as_bytes()), rgba: rgba.into() }
                 });
                 list.texture(layers::MARKER_TEXTURES - slot, texture, pill, None);
                 slot += 1;
@@ -405,13 +461,13 @@ impl State {
             let next_id = &mut self.next_popup_texture;
             let (id, texture) = self.popup_textures.entry(surface).or_insert_with(|| {
                 *next_id += 1;
-                (layers::POPUP_TEXTURES + *next_id, SurfaceTexture { width: 0, height: 0, rev: u64::MAX, rgba: Vec::new().into() })
+                (layers::POPUP_TEXTURES + *next_id, SurfaceTexture { changed: None, width: 0, height: 0, rev: u64::MAX, rgba: Vec::new().into() })
             });
             if texture.rev != rev || texture.width != width || texture.height != height {
                 let rgba = layers::overlay_rgba(width, height, |frame| {
                     frame.draw(&pixels.pixels, (0, 0).into(), pixels.scale, pixels.transform, None);
                 });
-                *texture = SurfaceTexture { width, height, rev, rgba: rgba.into() };
+                *texture = SurfaceTexture { changed: None, width, height, rev, rgba: rgba.into() };
             }
             list.texture(*id, texture, Rect { x: at.x, y: at.y, width: size.w, height: size.h }, None);
         }

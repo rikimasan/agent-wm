@@ -26,7 +26,7 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             with_states, BufferAssignment, CompositorClientState, CompositorHandler,
-            CompositorState, SurfaceAttributes,
+            CompositorState, Damage, SurfaceAttributes,
         },
         output::OutputHandler,
         selection::{
@@ -53,7 +53,7 @@ use crate::{
 use super::surface::WindowSurface;
 use super::HeldClipboard;
 use smithay::wayland::selection::SelectionSource;
-use super::{add_points, ClientState, State, SurfacePixels, Window};
+use super::{add_points, ClientState, Stale, State, SurfacePixels, Window};
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -86,11 +86,11 @@ impl CompositorHandler for State {
             .find(|popup| popup.wl_surface() == surface)
             .cloned();
 
-        let (assignment, scale, transform, delta, callbacks) = with_states(surface, |states| {
+        let (damage, assignment, scale, transform, delta, callbacks) = with_states(surface, |states| {
             let mut cache = states.cached_state.get::<SurfaceAttributes>();
             let attrs = cache.current();
-            attrs.damage.clear();
             (
+                std::mem::take(&mut attrs.damage),
                 attrs.buffer.take(),
                 attrs.buffer_scale.max(1),
                 Transform::from(attrs.buffer_transform),
@@ -104,13 +104,36 @@ impl CompositorHandler for State {
             .get(&id)
             .map_or_else(Point::default, |pixels| pixels.offset);
         let offset = add_points(previous_offset, delta);
+        // The part of the surface (its own coordinates) that was redrawn, when only a part was.
+        let mut redrawn: Option<Vec<Rect>> = None;
         match assignment {
             Some(BufferAssignment::NewBuffer(buffer)) => {
                 let configured = top.as_ref().is_none_or(|(_, top)| top.ensure_configured())
                     && popup.as_ref().is_none_or(PopupSurface::ensure_configured);
-                let copied = configured.then(|| Pixels::copy_from(&buffer)).flatten();
+                // A buffer that differs from the last only where the app says: take just that.
+                let parts = damaged_parts(&damage, scale).filter(|_| configured && delta == Point::default());
+                if let (Some(parts), Some(known)) = (parts, self.pixels.get_mut(&id)) {
+                    let same_kind = known.scale == scale && known.transform == transform && transform == Transform::Normal;
+                    let taken: Option<Vec<Rect>> =
+                        same_kind.then(|| parts.iter().map(|part| known.pixels.update_from(&buffer, *part)).collect()).flatten();
+                    if let Some(taken) = taken {
+                        if check_damage() && Pixels::copy_from(&buffer).is_some_and(|whole| !whole.same_as(&known.pixels)) {
+                            eprintln!("agent-wm: damage check: surface {id} changed outside its damage {taken:?}");
+                        }
+                        let down = |v: i32| v.div_euclid(scale);
+                        let up = |v: i32| (v + scale - 1).div_euclid(scale);
+                        redrawn = Some(
+                            taken
+                                .iter()
+                                .map(|p| Rect { x: down(p.x), y: down(p.y), width: up(p.x + p.width) - down(p.x), height: up(p.y + p.height) - down(p.y) })
+                                .collect(),
+                        );
+                    }
+                }
+                let copied = (configured && redrawn.is_none()).then(|| Pixels::copy_from(&buffer)).flatten();
                 buffer.release();
-                if let Some(pixels) = copied.filter(|pixels| {
+                if redrawn.is_some() {
+                } else if let Some(pixels) = copied.filter(|pixels| {
                     let size = pixels.logical_size(scale, transform);
                     size.w > 0 && size.h > 0
                 }) {
@@ -148,8 +171,9 @@ impl CompositorHandler for State {
 
         if let Some((window_id, top)) = top {
             let mut win_label = String::new();
+            let stale = self.window_damage(window_id, surface, redrawn.as_deref());
             if let Some(window) = self.windows.iter_mut().find(|w| w.id == window_id) {
-                window.surface_rev = window.surface_rev.saturating_add(1);
+                window.changed(stale);
                 win_label = window.meta.label.clone().unwrap_or_else(|| format!("win-{window_id}"));
             }
             if let Some((start_ms, started, op_name)) = self.pending_input.remove(&window_id) {
@@ -221,7 +245,7 @@ impl CompositorHandler for State {
                     .iter_mut()
                     .find(|w| w.surface.wl_surface() == &root)
                 {
-                    window.surface_rev = window.surface_rev.saturating_add(1);
+                    window.changed(Stale::Nothing);
                 }
             }
             if removed && previously_mapped {
@@ -235,8 +259,10 @@ impl CompositorHandler for State {
             let mut cur = Some(surface.clone());
             let mut owner: Option<(u64, String)> = None;
             while let Some(s) = cur {
+                let owner_id = self.windows.iter().find(|w| w.surface.wl_surface() == &s).map(|w| w.id);
+                let stale = owner_id.map_or(Stale::All, |id| self.window_damage(id, surface, redrawn.as_deref()));
                 if let Some(window) = self.windows.iter_mut().find(|w| w.surface.wl_surface() == &s) {
-                    window.surface_rev = window.surface_rev.saturating_add(1);
+                    window.changed(stale);
                     let lbl = window.meta.label.clone().unwrap_or_else(|| format!("win-{}", window.id));
                     owner = Some((window.id, lbl));
                     break;
@@ -442,6 +468,7 @@ impl State {
             rect,
             shown: rect,
             surface_rev: 1,
+            stale: Stale::All,
             meta,
             pid: client_pid,
             workspace,
@@ -627,3 +654,27 @@ delegate_seat!(State);
 delegate_shm!(State);
 delegate_xdg_decoration!(State);
 delegate_xdg_shell!(State);
+
+/// The rectangles (buffer pixels) an app says it redrew, if it said.
+fn damaged_parts(damage: &[Damage], scale: i32) -> Option<Vec<Rect>> {
+    let parts: Vec<Rect> = damage
+        .iter()
+        .map(|item| match item {
+            Damage::Buffer(r) => Rect { x: r.loc.x, y: r.loc.y, width: r.size.w, height: r.size.h },
+            Damage::Surface(r) => Rect {
+                x: r.loc.x.saturating_mul(scale),
+                y: r.loc.y.saturating_mul(scale),
+                width: r.size.w.saturating_mul(scale),
+                height: r.size.h.saturating_mul(scale),
+            },
+        })
+        .collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Whether to check every partial update against a full one (`AGENT_WM_CHECK_DAMAGE=1`), and
+/// say on stderr when they differ. For finding apps or code that get damage wrong.
+pub(super) fn check_damage() -> bool {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CHECK.get_or_init(|| std::env::var_os("AGENT_WM_CHECK_DAMAGE").is_some())
+}

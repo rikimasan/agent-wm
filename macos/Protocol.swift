@@ -11,6 +11,7 @@ import Foundation
 
 private let msgSceneJson: UInt8 = 1
 private let msgTexture: UInt8 = 2
+private let msgPatch: UInt8 = 4
 
 /// `Authorization` header line for agent-wm, from `AGENT_WM_TOKEN` (set by agent-harness when it
 /// launches the viewer). agent-wm rejects requests without it.
@@ -22,6 +23,8 @@ private let authHeader: String = {
 /// One thing agent-wm sent: a texture's pixels, or the scene that places the textures sent so far.
 enum StreamEvent {
     case texture(id: UInt64, rev: UInt64, width: Int, height: Int, rgba: Data)
+    /// The one rectangle of a texture that differs from the revision the viewer holds.
+    case patch(id: UInt64, rev: UInt64, x: Int, y: Int, width: Int, height: Int, rgba: Data)
     case scene(Scene)
 }
 
@@ -103,6 +106,8 @@ final class FrameStream: @unchecked Sendable {
                 let ok = payload.withUnsafeMutableBytes { raw in raw.baseAddress.map { readRaw(fd: fd, $0, len) } ?? (len == 0) }
                 guard ok else { break }
                 if header[0] == msgTexture, let event = textureEvent(payload) {
+                    onEvent?(event)
+                } else if header[0] == msgPatch, let event = patchEvent(payload) {
                     onEvent?(event)
                 } else if header[0] == msgSceneJson, let scene = parseScene(payload) {
                     onEvent?(.scene(scene))
@@ -206,6 +211,19 @@ private func textureEvent(_ payload: Data) -> StreamEvent? {
     let rgba = payload.subdata(in: 24..<payload.count)
     guard width > 0, height > 0, rgba.count == width * height * 4 else { return nil }
     return .texture(id: number(0, UInt64.self), rev: number(8, UInt64.self), width: width, height: height, rgba: rgba)
+}
+
+/// A patch frame's payload: id, revision (LE u64 each), x, y, width, height (LE u32 each), then RGBA.
+private func patchEvent(_ payload: Data) -> StreamEvent? {
+    guard payload.count >= 32 else { return nil }
+    func number<T: FixedWidthInteger>(_ at: Int, _: T.Type) -> T {
+        payload.subdata(in: at..<at + MemoryLayout<T>.size).withUnsafeBytes { T(littleEndian: $0.loadUnaligned(as: T.self)) }
+    }
+    let (x, y) = (Int(number(16, UInt32.self)), Int(number(20, UInt32.self)))
+    let (width, height) = (Int(number(24, UInt32.self)), Int(number(28, UInt32.self)))
+    let rgba = payload.subdata(in: 32..<payload.count)
+    guard rgba.count == width * height * 4 else { return nil }
+    return .patch(id: number(0, UInt64.self), rev: number(8, UInt64.self), x: x, y: y, width: width, height: height, rgba: rgba)
 }
 
 private func parseScene(_ payload: Data) -> Scene? {

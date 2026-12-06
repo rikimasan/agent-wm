@@ -189,8 +189,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let renderer: Renderer
     /// Write the first scene composed to this file and quit, in place of opening a window on it.
     private let snapshot: String?
+    /// How long after the first scene the snapshot is taken, so it can show changes that followed.
+    private let snapshotAfter: Double
+    private var snapshotDue = false
 
-    init(host: String, port: UInt16, title: String, renderer: Renderer, snapshot: String?) {
+    init(host: String, port: UInt16, title: String, renderer: Renderer, snapshot: String?, snapshotAfter: Double) {
+        self.snapshotAfter = snapshotAfter
         self.title = title
         self.renderer = renderer
         self.snapshot = snapshot
@@ -236,12 +240,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch event {
         case .texture(let id, let rev, let width, let height, let rgba):
             renderer.setTexture(id: id, rev: rev, width: width, height: height, rgba: rgba)
+        case .patch(let id, let rev, let x, let y, let width, let height, let rgba):
+            renderer.patchTexture(id: id, rev: rev, x: x, y: y, width: width, height: height, rgba: rgba)
         case .scene(let scene):
             renderer.setScene(scene)
             if let snapshot {
-                let written = renderer.writeSnapshot(to: snapshot)
-                if !written { fputs("could not write \(snapshot)\n", stderr) }
-                exit(written ? 0 : 1)
+                if !snapshotDue {
+                    snapshotDue = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + snapshotAfter) { [renderer] in
+                        let written = renderer.writeSnapshot(to: snapshot)
+                        if !written { fputs("could not write \(snapshot)\n", stderr) }
+                        exit(written ? 0 : 1)
+                    }
+                }
+                return
             }
             show(scene)
         }
@@ -290,6 +302,7 @@ enum AgentWmViewMain {
         var port: UInt16 = 8088
         var title = "Agent WM"
         var snapshot: String?
+        var snapshotAfter = 0.0
         var args = CommandLine.arguments.dropFirst().makeIterator()
         while let flag = args.next() {
             switch flag {
@@ -302,8 +315,14 @@ enum AgentWmViewMain {
                 port = p
             case "--title": if let v = args.next() { title = v }
             case "--snapshot": snapshot = args.next()
+            case "--after":
+                guard let v = args.next(), let seconds = Double(v), seconds >= 0 else {
+                    fputs("--after requires a number of seconds\n", stderr)
+                    exit(2)
+                }
+                snapshotAfter = seconds
             case "-h", "--help":
-                print("Usage: agent-wm-view [--host 127.0.0.1] [--port 8088] [--title \"Agent WM\"] [--snapshot out.png]")
+                print("Usage: agent-wm-view [--host 127.0.0.1] [--port 8088] [--title \"Agent WM\"] [--snapshot out.png [--after seconds]]")
                 exit(0)
             default:
                 fputs("Unknown option: \(flag)\n", stderr)
@@ -318,7 +337,7 @@ enum AgentWmViewMain {
             fputs("agent-wm-view: \(error)\n", stderr)
             exit(1)
         }
-        let delegate = AppDelegate(host: host, port: port, title: title, renderer: renderer, snapshot: snapshot)
+        let delegate = AppDelegate(host: host, port: port, title: title, renderer: renderer, snapshot: snapshot, snapshotAfter: snapshotAfter)
         app.delegate = delegate
         app.run()
     }

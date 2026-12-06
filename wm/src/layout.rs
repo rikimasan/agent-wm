@@ -374,6 +374,23 @@ pub(crate) struct Rect {
 }
 
 impl Rect {
+    /// Whether all of `other` lies inside this.
+    pub(crate) fn holds(&self, other: Rect) -> bool {
+        other.x >= self.x
+            && other.y >= self.y
+            && other.x.saturating_add(other.width) <= self.x.saturating_add(self.width)
+            && other.y.saturating_add(other.height) <= self.y.saturating_add(self.height)
+    }
+
+    /// The smallest rectangle holding all of `rects`, which must not be empty.
+    pub(crate) fn around(rects: &[Rect]) -> Rect {
+        let x = rects.iter().map(|r| r.x).min().unwrap_or(0);
+        let y = rects.iter().map(|r| r.y).min().unwrap_or(0);
+        let right = rects.iter().map(|r| r.x.saturating_add(r.width)).max().unwrap_or(0);
+        let bottom = rects.iter().map(|r| r.y.saturating_add(r.height)).max().unwrap_or(0);
+        Rect { x, y, width: right.saturating_sub(x), height: bottom.saturating_sub(y) }
+    }
+
     pub(crate) fn full((width, height): (u32, u32)) -> Self {
         Self {
             x: 0,

@@ -374,7 +374,7 @@ impl State {
             let resized = window.rect.width != rect.width || window.rect.height != rect.height;
             window.rect = rect;
             if resized {
-                window.surface_rev = window.surface_rev.saturating_add(1);
+                window.changed(super::Stale::All);
             }
             if window.surface.is_dialog() {
                 // Floating dialog: only shrink it if it doesn't fit; never force a tile size.

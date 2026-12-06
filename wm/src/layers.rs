@@ -130,7 +130,7 @@ mod tests {
     use std::sync::Arc;
 
     fn texture(width: u32, height: u32, pixel: [u8; 4]) -> SurfaceTexture {
-        SurfaceTexture { width, height, rev: 1, rgba: Arc::from(pixel.repeat((width * height) as usize)) }
+        SurfaceTexture { changed: None, width, height, rev: 1, rgba: Arc::from(pixel.repeat((width * height) as usize)) }
     }
 
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
@@ -169,7 +169,7 @@ mod tests {
         paint(&mut direct);
         let mut list = LayerList::new((2, 2));
         list.fill([90, 90, 90, 255], Rect { x: 0, y: 0, width: 2, height: 2 });
-        let overlay = SurfaceTexture { width: 2, height: 2, rev: 1, rgba: Arc::from(overlay_rgba(2, 2, paint)) };
+        let overlay = SurfaceTexture { changed: None, width: 2, height: 2, rev: 1, rgba: Arc::from(overlay_rgba(2, 2, paint)) };
         list.texture(2, &overlay, Rect { x: 0, y: 0, width: 2, height: 2 }, None);
         assert_eq!(list.compose().rgba, direct.rgba);
     }

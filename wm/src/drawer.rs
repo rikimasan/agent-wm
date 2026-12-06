@@ -324,6 +324,7 @@ impl NativeDrawer {
 
         self.rev = self.rev.saturating_add(1);
         let tex = SurfaceTexture {
+            changed: None,
             width: w,
             height: h,
             rev: self.rev,

@@ -57,7 +57,7 @@ impl State {
             // A menu redrew: its app's window is what viewers watch for changes.
             let owner = self.x11_menu_owner(&menu);
             if let Some(window) = self.windows.iter_mut().find(|w| Some(w.id) == owner) {
-                window.surface_rev = window.surface_rev.saturating_add(1);
+                window.changed(super::Stale::Nothing);
             }
             self.frame_changed();
             return;

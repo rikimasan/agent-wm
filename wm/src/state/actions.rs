@@ -32,7 +32,7 @@ use crate::{
 use smithay::wayland::selection::SelectionTarget;
 use super::HeldClipboard;
 use super::{
-    signal_group, DragRest, DragScript, KeyScript, DRAG_STEP, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL,
+    signal_group, Stale, DragRest, DragScript, KeyScript, DRAG_STEP, PendingSpawn, Settle, State, CLIPBOARD_MIMES, VIEW_INTERVAL,
 };
 
 impl State {
@@ -192,7 +192,7 @@ impl State {
         if self.layout != LayoutMode::Tile {
             window.rect.width = width as i32;
             window.rect.height = height as i32;
-            window.surface_rev = window.surface_rev.saturating_add(1);
+            window.changed(Stale::All);
         }
         window.surface.resize_to(width as i32, height as i32);
         self.frame_changed();

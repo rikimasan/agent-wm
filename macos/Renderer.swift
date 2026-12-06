@@ -152,6 +152,19 @@ final class Renderer {
         textures[id] = (rev, texture)
     }
 
+    /// Put the pixels agent-wm sent for one rectangle of a texture already held.
+    func patchTexture(id: UInt64, rev: UInt64, x: Int, y: Int, width: Int, height: Int, rgba: Data) {
+        guard let texture = textures[id]?.texture, x + width <= texture.width, y + height <= texture.height else { return }
+        if width > 0, height > 0 {
+            rgba.withUnsafeBytes { raw in
+                texture.replace(
+                    region: MTLRegionMake2D(x, y, width, height), mipmapLevel: 0,
+                    withBytes: raw.baseAddress!, bytesPerRow: width * 4)
+            }
+        }
+        textures[id] = (rev, texture)
+    }
+
     /// The scene to draw from now on. Textures it no longer uses are let go.
     func setScene(_ scene: Scene) {
         self.scene = scene
