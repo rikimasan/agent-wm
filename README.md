@@ -12,6 +12,7 @@ to see what happened when they did.
 | Component | What it is |
 |---|---|
 | `wm/` — **agent-wm** | A [Smithay](https://github.com/Smithay/smithay) Wayland compositor. Humans and agents drive the same windows: agents through an HTTP/JSON input API (`/act`: click, drag, scroll, type, keys) and screen capture (`/frame.png`), people through a viewer that forwards their real input. Runs headless in Docker today. |
+| `vm/`, `macos/vm-helper/` — **the Mac's Linux system** | A NixOS guest (`vm/guest.nix`) and the program that boots it and links its ports to the Mac, for running desktops without Docker Desktop. Experimental. |
 | `macos/`, `wm/src/bin/agent-wm-view/` — **viewers** | Windows onto an agent-wm screen for macOS (Swift, Metal) and Linux (Wayland client, OpenGL ES). agent-wm sends the screen as layers; a viewer places them on the GPU, draws nothing of its own, and forwards raw keyboard/pointer input, so the experience is the same on both. `--snapshot out.png` writes what a viewer would show, for comparing with agent-wm's own screenshot. |
 | `agent-harness` | Starts and controls workspaces (`open`, `wm …`), and profiles agent sessions from Claude Code, Codex, pi and agy into flamecharts, token usage and a step-by-step "journey" (`profile`, `sessions`, `models`, `status`). |
 | `blind-check` | Puts a zero-context LLM actor (Codex, Claude Code or agy) in front of a real surface (a desktop task in agent-wm, a web page, a CLI) and records objective telemetry: actions, reasoning trace, tokens, errors, frames. No LLM grading. The actor runs in its own container with only its workspace and one credential, and reaches agent-wm only through `wm-act`. |
@@ -37,6 +38,26 @@ On macOS, `macos/build-app.sh` builds `target/Agent WM.app`. Opening it starts a
 Docker, with `~/.agent-harness/desktop` as its workspace) and shows it; quitting leaves the
 desktop running, and the app's menu has "Stop Desktop and Quit". The build is signed for the
 Mac it was built on only.
+
+### Desktops without Docker Desktop (macOS, experimental)
+
+With `AGENT_HARNESS_VM=1`, `agent-harness open` and `wm up` start the desktop in a small NixOS
+system the harness runs itself on Apple's Virtualization framework, and `wm down` stops it there.
+Everything else (`wm act`, the viewers, `blind-check`) works as before: the desktop's port is
+reachable on the Mac at the same address.
+
+```bash
+vm/build.sh                    # the Linux system (kernel + read-only disk); Nix runs in a container
+vm/build-helper.sh             # agent-wm-vm, the program that owns the system, beside agent-harness
+agent-harness vm load-image    # copy this Mac's agent-harness:latest image into the system
+AGENT_HARNESS_VM=1 agent-harness open ~/.agent-harness/desktop
+agent-harness vm stop          # desktops stop; the system's data disk keeps what was installed
+```
+
+The system mounts `~/.agent-harness` at the same path and runs this same harness, so a desktop
+is started by the code a Linux host runs. For now a workspace folder must be inside
+`~/.agent-harness`, building the system still needs Docker, and agents that `blind-check` starts
+still run in the Mac's Docker.
 
 The harness never reads or writes your global agent config (`~/.claude`, `~/.codex`,
 `~/.gemini`, `~/.pi`). Agents in the workspace get their own homes under
