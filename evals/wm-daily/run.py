@@ -37,15 +37,13 @@ def fresh_wm(port, suite, name):
     r = sh([AH, "open", ws, "--name", name, "--no-host-data", "--no-open", "--port", str(port)], timeout=300)
     if r.returncode != 0:
         raise SystemExit(f"agent-wm failed to start: {r.stderr[-500:]}")
-    st = json.loads(sh([AH, "wm", "status", "--name", name, "--json"]).stdout)
-    name = st["session"]["containerName"]
     assets = os.path.join(suite, "assets")
     if os.path.isdir(assets):
-        r = sh(["docker", "cp", assets + "/.", f"{name}:/tmp/fixture-assets"])
+        r = sh([AH, "wm", "put", "--name", name, assets, "/tmp/fixture-assets"])
         if r.returncode != 0:
             raise SystemExit(f"copying assets failed: {r.stderr[-500:]}")
     with open(os.path.join(suite, "fixtures.sh")) as f:
-        r = subprocess.run(["docker", "exec", "-i", name, "sh", "-s"], stdin=f, capture_output=True, text=True, timeout=300)
+        r = subprocess.run([AH, "wm", "exec", "--name", name, "-i", "--", "sh", "-s"], stdin=f, capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
         raise SystemExit(f"fixtures failed: {r.stderr[-500:]}")
 
@@ -126,7 +124,9 @@ def main():
         if a.act_via:
             cmd += ["--act-via", a.act_via]
         # The suite's verify.py finds this run's desktop by name.
-        r = sh(cmd, timeout=900, env={**os.environ, "AGENT_WM_NAME": a.name})
+        # A verifier that calls agent-harness by name gets the build under test.
+        path = os.path.dirname(AH) + os.pathsep + os.environ.get("PATH", "")
+        r = sh(cmd, timeout=900, env={**os.environ, "AGENT_WM_NAME": a.name, "PATH": path})
         raw = r.stdout
         try:
             d = json.loads(raw[raw.index("{"):])

@@ -10,14 +10,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 AH = os.path.join(ROOT, "target", "release", "agent-harness")
 
 
-def container():
-    name = os.environ.get("AGENT_WM_NAME", "default")  # set by run.py
-    out = subprocess.run([AH, "wm", "status", "--name", name, "--json"], capture_output=True, text=True, check=True).stdout
-    return json.loads(out)["session"]["containerName"]
-
-
 def sh(cmd):
-    return subprocess.run(["docker", "exec", container(), "sh", "-lc", cmd], capture_output=True, text=True).stdout
+    name = os.environ.get("AGENT_WM_NAME", "default")  # set by run.py
+    return subprocess.run([AH, "wm", "exec", "--name", name, "--", "sh", "-lc", cmd], capture_output=True, text=True).stdout
 
 
 def read(path):
