@@ -179,8 +179,6 @@ func listenLoopback(_ port: UInt16) -> Int32? {
 final class Machine: NSObject, VZVirtualMachineDelegate {
     let vm: VZVirtualMachine
     let socketPath: String
-    /// Connections to the system stay open only while these objects live.
-    private var open: [Int32: VZVirtioSocketConnection] = [:]
     private var exposed: [UInt16: Int32] = [:]
     /// The folders of this Mac the system has now: one per slot, with the desktops that want it.
     /// A slot is a shared-folder device of its own, because giving a device a new set of folders
@@ -259,7 +257,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         exit(code)
     }
 
-    /// A connection to one of the system's ports, as a file descriptor. Called off the main queue.
+    /// A connection to one of the system's ports, as a file descriptor the caller closes. Called
+    /// off the main queue. The descriptor is a duplicate: the framework's own is closed when its
+    /// connection object goes, at a moment of its choosing, and its number is then given to
+    /// whatever opens next, so nothing here may hold on to that one.
     func connect(_ port: UInt32) -> Int32? {
         let wait = DispatchSemaphore(value: 0)
         var fd: Int32?
@@ -267,8 +268,8 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
             guard let device = self.vm.socketDevices.first as? VZVirtioSocketDevice else { wait.signal(); return }
             device.connect(toPort: port) { result in
                 if case .success(let conn) = result {
-                    fd = conn.fileDescriptor
-                    self.lock.lock(); self.open[conn.fileDescriptor] = conn; self.lock.unlock()
+                    let own = dup(conn.fileDescriptor)
+                    if own >= 0 { fd = own }
                 }
                 wait.signal()
             }
@@ -276,15 +277,11 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         wait.wait()
         return fd
     }
-    func release(_ fd: Int32) {
-        lock.lock(); let conn = open.removeValue(forKey: fd); lock.unlock()
-        conn?.close()
-    }
 
     /// Runs a command inside and returns the system's answer line as it is.
     func run(_ argv: [String], stdin: String? = nil) -> String {
         guard let fd = connect(controlPort) else { return #"{"error":"the system is not answering yet"}"# }
-        defer { release(fd) }
+        defer { close(fd) }
         var asked: [String: Any] = ["argv": argv]
         if let stdin { asked["stdin"] = stdin }
         guard let request = try? JSONSerialization.data(withJSONObject: asked),
@@ -304,11 +301,16 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
                 if client < 0 { break }
                 Thread.detachNewThread {
                     guard let guest = self.connect(linkPort), writeLine(guest, String(port)) else { close(client); return }
-                    Thread.detachNewThread { pump(from: client, to: guest) }
+                    let sent = DispatchSemaphore(value: 0)
+                    Thread.detachNewThread { pump(from: client, to: guest); sent.signal() }
                     drain(from: guest, to: client)
-                    // Both directions have ended once the system's side has closed.
+                    // The system's side has ended, so the other direction ends with it. Nothing is
+                    // closed until its thread has stopped: a closed descriptor's number is given to
+                    // the next connection, which that thread would then be shutting down.
+                    shutdown(client, SHUT_RD)
+                    sent.wait()
                     close(client)
-                    self.release(guest)
+                    close(guest)
                 }
             }
         }

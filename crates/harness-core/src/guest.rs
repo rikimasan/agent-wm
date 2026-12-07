@@ -191,7 +191,10 @@ pub fn serve_link(conn: UnixStream) -> Result<(), String> {
         sent
     });
     let back = relay(&desk, &conn);
-    let _ = conn.shutdown(Shutdown::Write);
+    // The desktop has said all it will, so the link is over in both directions. Ending only the
+    // sending side is not enough: across the virtual machine's socket device that sometimes
+    // never reaches the Mac (seen as 1 or 2 requests in 100 waiting until they time out).
+    let _ = conn.shutdown(Shutdown::Both);
     let sent = up.join().map_err(|_| "the link's sending side panicked")?;
     sent.and(back).map_err(|e| format!("link to port {port}: {e}"))
 }
