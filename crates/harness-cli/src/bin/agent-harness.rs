@@ -527,14 +527,9 @@ fn reach_in_vm(reach: &str, name: &str, mut argv: Vec<String>) -> Result<(), Str
 /// `agent-harness guest control|link`: what the Linux system runs for each connection from the
 /// Mac (see `harness_core::guest`).
 fn run_guest(args: &[String]) -> Result<(), String> {
-    use std::os::fd::AsFd;
     match args.first().map(String::as_str) {
         Some("control") => harness_core::guest::serve_control(std::io::stdin(), std::io::stdout()),
-        Some("link") => {
-            let conn = std::io::stdin().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
-            // Whatever kind of socket systemd accepted, it is read, written and shut down alike.
-            harness_core::guest::serve_link(std::os::unix::net::UnixStream::from(conn))
-        }
+        Some("link") => harness_core::guest::serve_links(),
         _ => Err("Usage: agent-harness guest control|link (run by the Linux system, not by hand)".into()),
     }
 }

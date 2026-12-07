@@ -502,6 +502,7 @@ dependencies = [
 name = "harness-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "ruzstd",
  "serde",
  "serde_json",

@@ -1,8 +1,9 @@
 //! The Linux side of a Mac's desktops. On a Mac the desktops run in a Linux system the harness
 //! starts (see `vm`), and that system runs this same harness: the Mac forwards the commands that
-//! start and stop desktops, and reaches each desktop through a link to its port. Both arrive as
-//! connections systemd accepts and hands over as standard input, so nothing here knows what kind
-//! of socket it is talking to.
+//! start and stop desktops, and reaches each desktop through a link to its port. systemd owns
+//! both listening sockets (vm/guest.nix): it starts one `guest control` per command, with the
+//! connection as its standard input, and hands the links' listening socket to one long-running
+//! `guest link`, because links are opened far too often to start a program for each.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -142,6 +143,35 @@ fn unmount_shared(args: &[String]) -> Value {
         None => json!({ "code": 0, "stdout": "", "stderr": "" }),
         Some("virtiofs") => ran(Command::new("umount").arg(path)),
         Some(other) => refused(format!("{path} is not a folder the Mac shares (it is {other})")),
+    }
+}
+
+/// Serves links on the listening socket systemd passed (descriptor 3), one thread each, forever.
+pub fn serve_links() -> Result<(), String> {
+    use std::os::fd::FromRawFd;
+    const PASSED: i32 = 3;
+    if std::env::var("LISTEN_FDS").ok().as_deref() != Some("1") {
+        return Err("guest link is started by systemd with its listening socket (LISTEN_FDS=1)".into());
+    }
+    loop {
+        // SAFETY: plain accept on a descriptor this process was started with; the addresses are
+        // not asked for. std's listeners cannot be used: they only take sockets of their own kind.
+        let fd = unsafe { libc::accept(PASSED, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted => continue,
+                _ => return Err(format!("accepting a link: {err}")),
+            }
+        }
+        // SAFETY: `fd` was just returned by accept and belongs to nothing else. Whatever kind of
+        // socket it is, it is only read, written and shut down, which every stream socket does.
+        let conn = unsafe { UnixStream::from_raw_fd(fd) };
+        std::thread::spawn(move || {
+            if let Err(e) = serve_link(conn) {
+                eprintln!("{e}");
+            }
+        });
     }
 }
 

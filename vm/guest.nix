@@ -7,16 +7,12 @@ let
     export AGENT_HARNESS_HOME="$(cat /run/agent-wm/home)" AGENT_HARNESS_IN_VM=1 HOME=/root
     exec ${harness}/bin/agent-harness guest ${what}
   '';
-  connection = what: {
-    serviceConfig = { ExecStart = serve what; StandardInput = "socket"; StandardOutput = "socket"; StandardError = "journal"; };
-    path = [ pkgs.docker pkgs.systemd pkgs.util-linux ];
-  };
-  listen = port: {
+  listen = port: accept: {
     wantedBy = [ "sockets.target" ];
     requires = [ "agent-wm-home.service" ];
     after = [ "agent-wm-home.service" ];
     # Any connection from the Mac: the virtual machine's socket device, not the network.
-    socketConfig = { ListenStream = "vsock::${toString port}"; Accept = true; };
+    socketConfig = { ListenStream = "vsock::${toString port}"; Accept = accept; };
   };
 in {
   imports = [ (modulesPath + "/profiles/minimal.nix") ];
@@ -59,10 +55,15 @@ in {
   };
   # The two ways in from the Mac (see crates/harness-core/src/guest.rs): harness commands, and
   # links to a desktop's port.
-  systemd.sockets.agent-wm-control = listen 7000;
-  systemd.services."agent-wm-control@" = connection "control";
-  systemd.sockets.agent-wm-link = listen 7001;
-  systemd.services."agent-wm-link@" = connection "link";
+  # A harness command: one program per connection, which is its standard input and output.
+  systemd.sockets.agent-wm-control = listen 7000 true;
+  systemd.services."agent-wm-control@" = {
+    serviceConfig = { ExecStart = serve "control"; StandardInput = "socket"; StandardOutput = "socket"; StandardError = "journal"; };
+    path = [ pkgs.docker pkgs.systemd pkgs.util-linux ];
+  };
+  # Links: one program takes every connection from the listening socket itself.
+  systemd.sockets.agent-wm-link = listen 7001 false;
+  systemd.services.agent-wm-link.serviceConfig = { ExecStart = serve "link"; Restart = "always"; };
 
   # The system's log goes to its console, which the Mac keeps as vm/console.log.
   services.journald.settings.Journal = { ForwardToConsole = "yes"; TTYPath = "/dev/hvc0"; MaxLevelConsole = "info"; };
