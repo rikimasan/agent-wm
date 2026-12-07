@@ -62,8 +62,48 @@ Usage:
   agent-harness wm spawn [--name default] [--url <http://...>] [--cmd "<cmd>"] [--terminal]
                          [--label <name>] [--status <state>]
   agent-harness wm act [--name default] [--out <screen.png>] [--actor agent|human] <action> ...
-  agent-harness wm status|down [--name default] [--json]"#
+  agent-harness wm status|down [--name default] [--json]
+  agent-harness wm exec [--name default] [-i] -- <command> ...   Run a command inside the desktop
+  agent-harness wm put [--name default] <folder> <folder inside> Copy a folder's contents into it"#
     );
+}
+
+/// `wm exec [--name N] [-i] -- <command>...` and `wm put [--name N] <folder> <folder inside>`:
+/// reaching into a desktop to set it up or check it, wherever it runs.
+fn run_wm_reach(action: &str, args: &[String]) -> Result<(), String> {
+    use harness_core::wm_client::{exec_in_desktop, put_in_desktop};
+    use std::io::{Read, Write};
+    let mut name = "default".to_string();
+    let mut input = false;
+    let mut i = 0;
+    while i < args.len() && args[i] != "--" {
+        match args[i].as_str() {
+            "--name" if i + 1 < args.len() => {
+                name = args[i + 1].clone();
+                i += 1;
+            }
+            "-i" if action == "exec" => input = true,
+            a if a.starts_with('-') => return Err(format!("Unknown option: {a}")),
+            _ => break,
+        }
+        i += 1;
+    }
+    let rest = if args.get(i).is_some_and(|a| a == "--") { &args[i + 1..] } else { &args[i..] };
+    if action == "put" {
+        let [from, to] = rest else { return Err("Usage: agent-harness wm put [--name default] <folder> <folder inside the desktop>".into()) };
+        return put_in_desktop(&name, Path::new(from), to);
+    }
+    if rest.is_empty() {
+        return Err("Usage: agent-harness wm exec [--name default] [-i] -- <command> ...".into());
+    }
+    let mut stdin = Vec::new();
+    if input {
+        std::io::stdin().read_to_end(&mut stdin).map_err(|e| format!("reading input: {e}"))?;
+    }
+    let out = exec_in_desktop(&name, rest, input.then_some(stdin.as_slice()))?;
+    let _ = std::io::stdout().write_all(&out.stdout);
+    let _ = std::io::stderr().write_all(&out.stderr);
+    process::exit(out.code);
 }
 
 fn run_wm(args: &[String]) -> Result<(), String> {
@@ -75,12 +115,15 @@ fn run_wm(args: &[String]) -> Result<(), String> {
         print_wm_help();
         return Ok(());
     }
+    if matches!(action, "exec" | "put") {
+        return run_wm_reach(action, &args[1..]);
+    }
     let allowed: &[&str] = match action {
         "up" => &["port", "size", "layout", "url", "cmd", "terminal", "open", "label", "status"],
         "open" | "down" | "status" => &[],
         "spawn" => &["url", "cmd", "terminal", "label", "status"],
         "act" => &["out", "actor"],
-        _ => return Err("Usage: agent-harness wm up|open|status|down|spawn|act".into()),
+        _ => return Err("Usage: agent-harness wm up|open|status|down|spawn|act|exec|put".into()),
     };
     let mut as_json = false;
     let mut flags = std::collections::HashMap::<String, String>::new();
@@ -393,9 +436,10 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
     use harness_core::{guest, vm, wm_client};
     let starts = match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
         (Some("open"), _) | (Some("wm"), Some("up")) => true,
-        (Some("wm"), Some("down")) => false,
+        (Some("wm"), Some("down" | "exec" | "put")) => false,
         _ => return None,
     };
+    let reach = args.get(1).filter(|a| matches!(a.as_str(), "exec" | "put")).cloned();
     let name = args
         .iter()
         .position(|a| a == "--name")
@@ -431,6 +475,9 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
         if let Some(dir) = &folder {
             vm::share(dir)?;
         }
+        if let Some(reach) = reach.as_deref() {
+            return reach_in_vm(reach, argv);
+        }
         let out = vm::run(&argv, std::time::Duration::from_secs(180))?;
         print!("{}", out.stdout);
         if out.code != 0 {
@@ -447,6 +494,33 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
         }
         Ok(())
     })())
+}
+
+/// `wm exec` and `wm put` for a desktop in the Linux system: the same command, run there. What
+/// `put` copies is shared with the system first; what `exec` reads is sent along as text.
+fn reach_in_vm(reach: &str, mut argv: Vec<String>) -> Result<(), String> {
+    use harness_core::vm;
+    use std::io::Read;
+    let limit = std::time::Duration::from_secs(600);
+    if reach == "put" {
+        // The folder to copy is the last but one word: `wm put [--name N] <folder> <folder inside>`.
+        let at = argv.len().checked_sub(2).filter(|&i| i >= 2).ok_or("wm put takes a folder and a folder inside the desktop")?;
+        let from = std::fs::canonicalize(&argv[at]).map_err(|e| format!("{}: {e}", argv[at]))?;
+        vm::share(&from)?;
+        argv[at] = from.to_string_lossy().into_owned();
+        let out = vm::run(&argv, limit)?;
+        return if out.code == 0 { Ok(()) } else { Err(out.stderr.trim().trim_start_matches("Error: ").to_string()) };
+    }
+    let before_command = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let input = argv[..before_command].iter().any(|a| a == "-i");
+    let mut text = String::new();
+    if input {
+        std::io::stdin().read_to_string(&mut text).map_err(|e| format!("reading input (it must be text): {e}"))?;
+    }
+    let out = vm::run_with_input(&argv, input.then_some(text.as_str()), limit)?;
+    print!("{}", out.stdout);
+    eprint!("{}", out.stderr);
+    process::exit(out.code);
 }
 
 /// `agent-harness guest control|link`: what the Linux system runs for each connection from the

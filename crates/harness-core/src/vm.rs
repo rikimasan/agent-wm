@@ -95,7 +95,16 @@ pub fn ensure_running() -> Result<(), String> {
 
 /// Runs a harness command inside the system.
 pub fn run(argv: &[String], timeout: Duration) -> Result<Output, String> {
-    let reply = ask(&json!({ "op": "run", "argv": argv }), timeout)?;
+    run_with_input(argv, None, timeout)
+}
+
+/// Runs a harness command inside the system, giving it `stdin` to read.
+pub fn run_with_input(argv: &[String], stdin: Option<&str>, timeout: Duration) -> Result<Output, String> {
+    let mut request = json!({ "op": "run", "argv": argv });
+    if let Some(text) = stdin {
+        request["stdin"] = json!(text);
+    }
+    let reply = ask(&request, timeout)?;
     Ok(Output {
         code: reply["code"].as_i64().unwrap_or(1) as i32,
         stdout: reply["stdout"].as_str().unwrap_or_default().to_string(),

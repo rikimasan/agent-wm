@@ -5,7 +5,8 @@
 // that outlives system updates, and then serves <home>/vm/control.sock: one JSON line in, one
 // JSON line out.
 //
-//   {"op":"run","argv":[...]}   run a harness command inside; the system's own answer comes back
+//   {"op":"run","argv":[...]}   run a harness command inside (with "stdin":"..." as its input, if
+//                               given); the system's own answer comes back
 //   {"op":"expose","port":N}    make the system's port N reachable at 127.0.0.1:N on this Mac
 //   {"op":"unexpose","port":N}
 //   {"op":"share","path":"/a/folder"}   give the system a folder of this Mac; answers {"name":"…"},
@@ -268,10 +269,12 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     }
 
     /// Runs a command inside and returns the system's answer line as it is.
-    func run(_ argv: [String]) -> String {
+    func run(_ argv: [String], stdin: String? = nil) -> String {
         guard let fd = connect(controlPort) else { return #"{"error":"the system is not answering yet"}"# }
         defer { release(fd) }
-        guard let request = try? JSONSerialization.data(withJSONObject: ["argv": argv]),
+        var asked: [String: Any] = ["argv": argv]
+        if let stdin { asked["stdin"] = stdin }
+        guard let request = try? JSONSerialization.data(withJSONObject: asked),
               writeLine(fd, String(decoding: request, as: UTF8.self)),
               let reply = readLine(fd) else { return #"{"error":"the system closed the connection without answering"}"# }
         return reply
@@ -339,7 +342,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         switch (op, port) {
         case ("run", _):
             guard let argv = request["argv"] as? [String] else { return #"{"error":"run needs \"argv\""}"# }
-            return run(argv)
+            return run(argv, stdin: request["stdin"] as? String)
         case ("expose", let port?): return expose(port)
         case ("unexpose", let port?): return unexpose(port)
         case ("share", _):

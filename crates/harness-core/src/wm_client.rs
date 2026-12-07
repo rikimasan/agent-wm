@@ -332,6 +332,57 @@ pub fn vm_desktop_port(name: &str) -> Option<u16> {
     load_record(name).ok().flatten().filter(|rec| rec.vm).map(|rec| rec.port)
 }
 
+/// What a command run inside a desktop printed and returned.
+pub struct DesktopOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+fn desktop_container(name: &str) -> Result<String, String> {
+    required_record(name)?
+        .container_name
+        .ok_or_else(|| format!("desktop \"{name}\" does not run in a container, so there is nothing to reach into"))
+}
+
+/// Runs a command inside a desktop's container, as the desktop's user, giving it `stdin` if any.
+/// For setting a desktop up and checking it afterwards; an actor never needs it.
+pub fn exec_in_desktop(name: &str, command: &[String], stdin: Option<&[u8]>) -> Result<DesktopOutput, String> {
+    use std::io::Write;
+    let container = desktop_container(name)?;
+    let mut cmd = Command::new("docker");
+    cmd.arg("exec");
+    if stdin.is_some() {
+        cmd.arg("-i");
+    }
+    let mut child = cmd
+        .arg(container)
+        .args(command)
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("docker exec: {e}"))?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // A command that stops reading early is not a failure of this one.
+        let _ = pipe.write_all(bytes);
+    }
+    let out = child.wait_with_output().map_err(|e| format!("docker exec: {e}"))?;
+    Ok(DesktopOutput { code: out.status.code().unwrap_or(1), stdout: out.stdout, stderr: out.stderr })
+}
+
+/// Copies what is in the folder `from` into the folder `to` inside a desktop's container.
+pub fn put_in_desktop(name: &str, from: &Path, to: &str) -> Result<(), String> {
+    let container = desktop_container(name)?;
+    let out = Command::new("docker")
+        .arg("cp")
+        .arg(format!("{}/.", from.display()))
+        .arg(format!("{container}:{to}"))
+        .output()
+        .map_err(|e| format!("docker cp: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(format!("docker cp failed: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+}
+
 /// All recorded workspace sessions (unreadable records are skipped).
 pub fn list_records() -> Vec<WmSessionRecord> {
     let Ok(rd) = fs::read_dir(harness_home().join("wm")) else { return Vec::new() };

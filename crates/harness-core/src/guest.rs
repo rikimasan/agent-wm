@@ -21,34 +21,35 @@ pub fn in_guest() -> bool {
     std::env::var("AGENT_HARNESS_IN_VM").is_ok_and(|v| v == "1")
 }
 
-/// Answers one request: a line `{"argv": [...]}`, answered with a line
-/// `{"code": n, "stdout": "...", "stderr": "..."}`.
+/// Answers one request: a line `{"argv": [...]}`, with `"stdin": "..."` if the command is to be
+/// given input, answered with a line `{"code": n, "stdout": "...", "stderr": "..."}`.
 pub fn serve_control(input: impl Read, mut output: impl Write) -> Result<(), String> {
     let mut line = String::new();
     BufReader::new(input.take(MAX_REQUEST))
         .read_line(&mut line)
         .map_err(|e| format!("reading the request: {e}"))?;
     let reply = match control_argv(&line) {
-        Ok(argv) => run_forwarded(&argv),
+        Ok((argv, stdin)) => run_forwarded(&argv, stdin.as_deref()),
         Err(e) => json!({ "code": 2, "stdout": "", "stderr": e }),
     };
     writeln!(output, "{reply}").map_err(|e| format!("writing the reply: {e}"))
 }
 
-fn control_argv(line: &str) -> Result<Vec<String>, String> {
+fn control_argv(line: &str) -> Result<(Vec<String>, Option<String>), String> {
     let req: Value = serde_json::from_str(line).map_err(|e| format!("request is not JSON: {e}"))?;
     let argv: Vec<String> = req["argv"]
         .as_array()
         .and_then(|a| a.iter().map(|v| v.as_str().map(String::from)).collect())
         .ok_or("request needs \"argv\": a list of strings")?;
+    let stdin = req["stdin"].as_str().map(String::from);
     match argv.first().map(String::as_str) {
-        Some("ping" | "poweroff" | "load-image" | "mount-shared") => Ok(argv),
-        Some(cmd) if FORWARDED.contains(&cmd) => Ok(argv),
+        Some("ping" | "poweroff" | "load-image" | "mount-shared") => Ok((argv, stdin)),
+        Some(cmd) if FORWARDED.contains(&cmd) => Ok((argv, stdin)),
         other => Err(format!("not a command the guest runs: {}", other.unwrap_or("(none)"))),
     }
 }
 
-fn run_forwarded(argv: &[String]) -> Value {
+fn run_forwarded(argv: &[String], stdin: Option<&str>) -> Value {
     let mut cmd = match argv[0].as_str() {
         "ping" => return json!({ "code": 0, "stdout": "", "stderr": "" }),
         "poweroff" => {
@@ -72,7 +73,19 @@ fn run_forwarded(argv: &[String]) -> Value {
             c
         }
     };
-    match cmd.stdin(Stdio::null()).output() {
+    let ran = cmd
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+                // A command that stops reading early is not a failure of this one.
+                let _ = pipe.write_all(text.as_bytes());
+            }
+            child.wait_with_output()
+        });
+    match ran {
         Ok(out) => json!({
             "code": out.status.code().unwrap_or(1),
             "stdout": String::from_utf8_lossy(&out.stdout),
