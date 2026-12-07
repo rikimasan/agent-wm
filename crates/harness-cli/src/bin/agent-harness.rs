@@ -32,6 +32,8 @@ Primary commands:
   agent-harness open [dir] [--name default] [--port <port>] [--isolated] [--no-host-data] [--wait] [--no-open] [--json]
   agent-harness profile [latest|<id>|fleet] [--days 14] [--json] [--trace-out <file.json>] [--html <file.html>] [--include-waits]
                                        Execution flamechart (single session) or cross-session usage & friction telemetry (fleet)
+  agent-harness vm start|stop|load-image
+                                       macOS, experimental: the Linux system desktops run in when AGENT_HARNESS_VM=1
   agent-harness sessions [--all] [--json]
                                        Inspect passive live coordinator -> subagent trees (agy/codex/claude/pi)
   agent-harness models [--runtime <id>] [--all] [--live] [--stats] [--json]
@@ -384,6 +386,110 @@ fn run_launch_workspace(args: &[String], initial_dir: Option<&str>) -> Result<()
     Ok(())
 }
 
+/// On a Mac whose desktops run in the Linux system, starting and stopping a desktop is that
+/// system's work: the command is run there, and the desktop's port is then made reachable here.
+/// Returns None for every command this Mac runs itself.
+fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
+    use harness_core::{guest, vm, wm_client};
+    let starts = match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
+        (Some("open"), _) | (Some("wm"), Some("up")) => true,
+        (Some("wm"), Some("down")) => false,
+        _ => return None,
+    };
+    let name = args
+        .iter()
+        .position(|a| a == "--name")
+        .and_then(|i| args.get(i + 1))
+        .map_or("default", String::as_str);
+    let was_here = wm_client::vm_desktop_port(name);
+    if guest::in_guest() || !(was_here.is_some() || (starts && vm::wanted())) {
+        return None;
+    }
+    Some((|| {
+        let mut argv = args.to_vec();
+        let view = args[0] == "open" && !args.iter().any(|a| a == "--no-open");
+        if args[0] == "open" {
+            // The system sees the harness's own folder and nothing else of this Mac.
+            let at = (1..argv.len()).find(|&i| !argv[i].starts_with('-') && !matches!(argv[i - 1].as_str(), "--name" | "--port"));
+            let dir = at.map(|i| argv[i].clone()).ok_or("Name the workspace folder to open")?;
+            let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{dir}: {e}"))?;
+            let home = std::fs::canonicalize(harness_core::harness_home()).map_err(|e| e.to_string())?;
+            if !dir.starts_with(&home) {
+                return Err(format!(
+                    "{} is outside {}: desktops in the Linux system can only open folders inside it for now",
+                    dir.display(),
+                    home.display()
+                ));
+            }
+            argv[at.unwrap()] = dir.to_string_lossy().into_owned();
+            if view {
+                argv.push("--no-open".into());
+            }
+        }
+        argv.retain(|a| a != "--open");
+        vm::ensure_running()?;
+        let out = vm::run(&argv, std::time::Duration::from_secs(180))?;
+        print!("{}", out.stdout);
+        if out.code != 0 {
+            return Err(out.stderr.trim().trim_start_matches("Error: ").to_string());
+        }
+        eprint!("{}", out.stderr);
+        if let Some(port) = was_here.filter(|_| !starts) {
+            return vm::unexpose(port);
+        }
+        let port = wm_client::vm_desktop_port(name).ok_or("the desktop started but left no record")?;
+        vm::expose(port)?;
+        if view {
+            open_wm_viewer(name)?;
+        }
+        Ok(())
+    })())
+}
+
+/// `agent-harness guest control|link`: what the Linux system runs for each connection from the
+/// Mac (see `harness_core::guest`).
+fn run_guest(args: &[String]) -> Result<(), String> {
+    use std::os::fd::AsFd;
+    match args.first().map(String::as_str) {
+        Some("control") => harness_core::guest::serve_control(std::io::stdin(), std::io::stdout()),
+        Some("link") => {
+            let conn = std::io::stdin().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
+            // Whatever kind of socket systemd accepted, it is read, written and shut down alike.
+            harness_core::guest::serve_link(std::os::unix::net::UnixStream::from(conn))
+        }
+        _ => Err("Usage: agent-harness guest control|link (run by the Linux system, not by hand)".into()),
+    }
+}
+
+/// `agent-harness vm start|stop|load-image`: the Linux system a Mac's desktops run in.
+fn run_vm(args: &[String]) -> Result<(), String> {
+    use harness_core::vm;
+    match args.first().map(String::as_str) {
+        Some("start") => vm::ensure_running(),
+        Some("stop") => vm::stop(),
+        Some("load-image") => {
+            // Until the system pulls its image itself: copy this Mac's Docker image into it.
+            let image = harness_core::wm_client::default_image();
+            let tar = vm::vm_dir().join("image.tar");
+            vm::ensure_running()?;
+            let saved = process::Command::new("docker")
+                .args(["save", &image, "-o"])
+                .arg(&tar)
+                .status()
+                .map_err(|e| format!("docker save: {e}"))?;
+            if !saved.success() {
+                return Err(format!("docker save {image} failed"));
+            }
+            let out = vm::run(&["load-image".into(), tar.to_string_lossy().into_owned()], std::time::Duration::from_secs(900));
+            let _ = std::fs::remove_file(&tar);
+            let out = out?;
+            print!("{}", out.stdout);
+            if out.code == 0 { Ok(()) } else { Err(out.stderr.trim().to_string()) }
+        }
+        _ => Err("Usage: agent-harness vm start|stop|load-image".into()),
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let sub = args.first().map(String::as_str);
@@ -407,6 +513,9 @@ fn main() {
     };
 
     let outcome: Result<(), String> = match sub {
+        _ if let Some(done) = run_in_vm(&args) => done,
+        Some("guest") => run_guest(rest),
+        Some("vm") => run_vm(rest),
         None => run_launch_workspace(&[], None),
         Some("open") => run_launch_workspace(rest, None),
         Some("wm") => run_wm(rest),

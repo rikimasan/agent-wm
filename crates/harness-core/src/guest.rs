@@ -1,0 +1,185 @@
+//! The Linux side of a Mac's desktops. On a Mac the desktops run in a Linux system the harness
+//! starts (see `vm`), and that system runs this same harness: the Mac forwards the commands that
+//! start and stop desktops, and reaches each desktop through a link to its port. Both arrive as
+//! connections systemd accepts and hands over as standard input, so nothing here knows what kind
+//! of socket it is talking to.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+
+/// Commands the Mac may run here. Everything else is refused.
+const FORWARDED: [&str; 2] = ["open", "wm"];
+/// The longest request line accepted.
+const MAX_REQUEST: u64 = 64 * 1024;
+
+/// True in the Linux system a Mac's desktops run in.
+pub fn in_guest() -> bool {
+    std::env::var("AGENT_HARNESS_IN_VM").is_ok_and(|v| v == "1")
+}
+
+/// Answers one request: a line `{"argv": [...]}`, answered with a line
+/// `{"code": n, "stdout": "...", "stderr": "..."}`.
+pub fn serve_control(input: impl Read, mut output: impl Write) -> Result<(), String> {
+    let mut line = String::new();
+    BufReader::new(input.take(MAX_REQUEST))
+        .read_line(&mut line)
+        .map_err(|e| format!("reading the request: {e}"))?;
+    let reply = match control_argv(&line) {
+        Ok(argv) => run_forwarded(&argv),
+        Err(e) => json!({ "code": 2, "stdout": "", "stderr": e }),
+    };
+    writeln!(output, "{reply}").map_err(|e| format!("writing the reply: {e}"))
+}
+
+fn control_argv(line: &str) -> Result<Vec<String>, String> {
+    let req: Value = serde_json::from_str(line).map_err(|e| format!("request is not JSON: {e}"))?;
+    let argv: Vec<String> = req["argv"]
+        .as_array()
+        .and_then(|a| a.iter().map(|v| v.as_str().map(String::from)).collect())
+        .ok_or("request needs \"argv\": a list of strings")?;
+    match argv.first().map(String::as_str) {
+        Some("ping" | "poweroff" | "load-image") => Ok(argv),
+        Some(cmd) if FORWARDED.contains(&cmd) => Ok(argv),
+        other => Err(format!("not a command the guest runs: {}", other.unwrap_or("(none)"))),
+    }
+}
+
+fn run_forwarded(argv: &[String]) -> Value {
+    let mut cmd = match argv[0].as_str() {
+        "ping" => return json!({ "code": 0, "stdout": "", "stderr": "" }),
+        "poweroff" => {
+            let mut c = Command::new("systemctl");
+            c.args(["poweroff", "--no-block"]);
+            c
+        }
+        "load-image" => {
+            let mut c = Command::new("docker");
+            c.args(["load", "-i"]).args(&argv[1..]);
+            c
+        }
+        _ => {
+            let exe = match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(e) => return json!({ "code": 1, "stdout": "", "stderr": format!("no path to the harness: {e}") }),
+            };
+            let mut c = Command::new(exe);
+            c.args(argv);
+            c
+        }
+    };
+    match cmd.stdin(Stdio::null()).output() {
+        Ok(out) => json!({
+            "code": out.status.code().unwrap_or(1),
+            "stdout": String::from_utf8_lossy(&out.stdout),
+            "stderr": String::from_utf8_lossy(&out.stderr),
+        }),
+        Err(e) => json!({ "code": 1, "stdout": "", "stderr": format!("could not run {}: {e}", argv[0]) }),
+    }
+}
+
+/// Joins a connection to one of this system's own ports. The connection starts with the port
+/// number and a newline; every byte after that passes through unchanged in both directions.
+pub fn serve_link(conn: UnixStream) -> Result<(), String> {
+    let port = link_port(&conn)?;
+    let desk = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("nothing answers on port {port}: {e}"))?;
+    let _ = desk.set_nodelay(true);
+    let (conn_in, desk_in) = (
+        conn.try_clone().map_err(|e| e.to_string())?,
+        desk.try_clone().map_err(|e| e.to_string())?,
+    );
+    let up = std::thread::spawn(move || {
+        let sent = relay(&conn_in, &desk_in);
+        let _ = desk_in.shutdown(Shutdown::Write);
+        sent
+    });
+    let back = relay(&desk, &conn);
+    let _ = conn.shutdown(Shutdown::Write);
+    let sent = up.join().map_err(|_| "the link's sending side panicked")?;
+    sent.and(back).map_err(|e| format!("link to port {port}: {e}"))
+}
+
+/// Copies until `from` ends. Plain reads and writes: the connection from the Mac is not a kind
+/// of socket the kernel's faster copying paths (which `std::io::copy` picks) can be trusted on.
+fn relay(mut from: impl Read, mut to: impl Write) -> std::io::Result<()> {
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match from.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => to.write_all(&chunk[..n])?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // The other side going away is how a link normally ends.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Reads the port line one byte at a time, so nothing that follows it is taken.
+fn link_port(mut conn: &UnixStream) -> Result<u16, String> {
+    let mut digits = String::new();
+    let mut byte = [0u8; 1];
+    loop {
+        conn.read_exact(&mut byte).map_err(|e| format!("reading the port: {e}"))?;
+        match byte[0] {
+            b'\n' => break,
+            b @ b'0'..=b'9' if digits.len() < 5 => digits.push(b as char),
+            _ => return Err("a link starts with a port number and a newline".into()),
+        }
+    }
+    digits.parse().map_err(|_| format!("not a port: {digits}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn control(request: &str) -> Value {
+        let mut out = Vec::new();
+        serve_control(request.as_bytes(), &mut out).unwrap();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn control_answers_a_ping_and_refuses_what_it_does_not_run() {
+        assert_eq!(control("{\"argv\":[\"ping\"]}\n")["code"], 0);
+        let refused = control("{\"argv\":[\"sh\",\"-c\",\"id\"]}\n");
+        assert_eq!(refused["code"], 2);
+        assert!(refused["stderr"].as_str().unwrap().contains("not a command"));
+        assert_eq!(control("not json\n")["code"], 2);
+        assert_eq!(control("{\"argv\":[]}\n")["code"], 2);
+    }
+
+    #[test]
+    fn a_link_carries_bytes_both_ways_to_the_port_it_names() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let echo = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut got = [0u8; 5];
+            s.read_exact(&mut got).unwrap();
+            s.write_all(&got.map(|b| b.to_ascii_uppercase())).unwrap();
+        });
+        let (mut mac, guest) = UnixStream::pair().unwrap();
+        let link = std::thread::spawn(move || serve_link(guest));
+        // The port line and the first bytes arrive together: none of the bytes may be lost.
+        mac.write_all(format!("{port}\nhello").as_bytes()).unwrap();
+        let mut back = [0u8; 5];
+        mac.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"HELLO");
+        drop(mac);
+        echo.join().unwrap();
+        link.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_link_refuses_anything_but_a_port() {
+        let (mut mac, guest) = UnixStream::pair().unwrap();
+        mac.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        assert!(serve_link(guest).is_err());
+    }
+}

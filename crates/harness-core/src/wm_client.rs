@@ -55,6 +55,10 @@ pub struct WmSessionRecord {
     /// Bearer token agent-wm requires on every HTTP request (see `WmEndpoint`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// True for a desktop in the Linux system a Mac runs its desktops in (see `vm`): starting
+    /// and stopping it is that system's job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vm: bool,
 }
 
 impl WmSessionRecord {
@@ -321,6 +325,11 @@ fn load_record(name: &str) -> Result<Option<WmSessionRecord>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("Failed reading {}: {e}", path.display())),
     }
+}
+
+/// The recorded port of a desktop that runs in the Mac's Linux system, if `name` is one.
+pub fn vm_desktop_port(name: &str) -> Option<u16> {
+    load_record(name).ok().flatten().filter(|rec| rec.vm).map(|rec| rec.port)
 }
 
 /// All recorded workspace sessions (unreadable records are skipped).
@@ -1081,6 +1090,7 @@ pub fn start_wm_session(opts: &StartWmOptions) -> Result<Value, String> {
                     .then(|| format!("agent-wm-{name}-{}-{}", std::process::id(), now_ms())),
                 socket_path: None,
                 token: Some(random_hex_token()?),
+                vm: crate::guest::in_guest(),
                 project_dir: opts.project_dir.as_deref().map(|p| {
                     fs::canonicalize(p)
                         .unwrap_or_else(|_| PathBuf::from(p))
