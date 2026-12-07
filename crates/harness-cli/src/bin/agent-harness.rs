@@ -473,10 +473,10 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
         argv.retain(|a| a != "--open");
         vm::ensure_running()?;
         if let Some(dir) = &folder {
-            vm::share(dir)?;
+            vm::share(dir, name)?;
         }
         if let Some(reach) = reach.as_deref() {
-            return reach_in_vm(reach, argv);
+            return reach_in_vm(reach, name, argv);
         }
         let out = vm::run(&argv, std::time::Duration::from_secs(180))?;
         print!("{}", out.stdout);
@@ -485,6 +485,7 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
         }
         eprint!("{}", out.stderr);
         if let Some(port) = was_here.filter(|_| !starts) {
+            vm::unshare(name)?;
             return vm::unexpose(port);
         }
         let port = wm_client::vm_desktop_port(name).ok_or("the desktop started but left no record")?;
@@ -498,7 +499,7 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
 
 /// `wm exec` and `wm put` for a desktop in the Linux system: the same command, run there. What
 /// `put` copies is shared with the system first; what `exec` reads is sent along as text.
-fn reach_in_vm(reach: &str, mut argv: Vec<String>) -> Result<(), String> {
+fn reach_in_vm(reach: &str, name: &str, mut argv: Vec<String>) -> Result<(), String> {
     use harness_core::vm;
     use std::io::Read;
     let limit = std::time::Duration::from_secs(600);
@@ -506,7 +507,7 @@ fn reach_in_vm(reach: &str, mut argv: Vec<String>) -> Result<(), String> {
         // The folder to copy is the last but one word: `wm put [--name N] <folder> <folder inside>`.
         let at = argv.len().checked_sub(2).filter(|&i| i >= 2).ok_or("wm put takes a folder and a folder inside the desktop")?;
         let from = std::fs::canonicalize(&argv[at]).map_err(|e| format!("{}: {e}", argv[at]))?;
-        vm::share(&from)?;
+        vm::share(&from, name)?;
         argv[at] = from.to_string_lossy().into_owned();
         let out = vm::run(&argv, limit)?;
         return if out.code == 0 { Ok(()) } else { Err(out.stderr.trim().trim_start_matches("Error: ").to_string()) };

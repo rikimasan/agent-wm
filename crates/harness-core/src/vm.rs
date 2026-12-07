@@ -117,20 +117,32 @@ pub fn expose(port: u16) -> Result<(), String> {
     ask(&json!({ "op": "expose", "port": port }), Duration::from_secs(5)).map(|_| ())
 }
 
-/// Gives the system a folder of this Mac, at the path it has here. Folders inside the harness's
-/// own folder are there already.
-pub fn share(dir: &std::path::Path) -> Result<(), String> {
+/// Gives the system a folder of this Mac, at the path it has here, for as long as `desktop`
+/// wants it. Folders inside the harness's own folder are there already.
+pub fn share(dir: &std::path::Path, desktop: &str) -> Result<(), String> {
     let home = std::fs::canonicalize(harness_home()).unwrap_or_else(|_| harness_home());
     if dir.starts_with(&home) || dir.starts_with(harness_home()) {
         return Ok(());
     }
     let path = dir.to_str().ok_or_else(|| format!("{} is not a path the system can be given", dir.display()))?;
-    let name = ask(&json!({ "op": "share", "path": path }), Duration::from_secs(10))?["name"]
+    let tag = ask(&json!({ "op": "share", "path": path, "for": desktop }), Duration::from_secs(10))?["tag"]
         .as_str()
-        .ok_or("the helper did not name the shared folder")?
+        .ok_or("the helper did not say where the shared folder is")?
         .to_string();
-    let out = run(&["mount-shared".into(), name, path.into()], Duration::from_secs(20))?;
+    let out = run(&["mount-shared".into(), tag, path.into()], Duration::from_secs(20))?;
     if out.code == 0 { Ok(()) } else { Err(format!("sharing {path}: {}", out.stderr.trim())) }
+}
+
+/// Takes back the folders only `desktop` wanted.
+pub fn unshare(desktop: &str) -> Result<(), String> {
+    let reply = ask(&json!({ "op": "unshare", "for": desktop }), Duration::from_secs(10))?;
+    for path in reply["freed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let out = run(&["unmount-shared".into(), path.into()], Duration::from_secs(20))?;
+        if out.code != 0 {
+            return Err(format!("letting go of {path}: {}", out.stderr.trim()));
+        }
+    }
+    Ok(())
 }
 
 /// Stops listening for a port made reachable with `expose`.

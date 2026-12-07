@@ -9,8 +9,10 @@
 //                               given); the system's own answer comes back
 //   {"op":"expose","port":N}    make the system's port N reachable at 127.0.0.1:N on this Mac
 //   {"op":"unexpose","port":N}
-//   {"op":"share","path":"/a/folder"}   give the system a folder of this Mac; answers {"name":"…"},
-//                                 the folder's name under the system's mount of everything shared
+//   {"op":"share","path":"/a/folder","for":"<desktop>"}
+//                               give the system a folder of this Mac for as long as that desktop
+//                               wants it; answers {"tag":"…"}, what the system mounts to see it
+//   {"op":"unshare","for":"<desktop>"}  the desktop is done with its folders
 //   {"op":"stop"}               shut the system down; this process then exits
 import Foundation
 import Virtualization
@@ -180,8 +182,13 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     /// Connections to the system stay open only while these objects live.
     private var open: [Int32: VZVirtioSocketConnection] = [:]
     private var exposed: [UInt16: Int32] = [:]
-    /// Folders of this Mac given to the system since it started, by the name each has there.
-    private var shared: [String: String] = [:]
+    /// The folders of this Mac the system has now: one per slot, with the desktops that want it.
+    /// A slot is a shared-folder device of its own, because giving a device a new set of folders
+    /// cuts off the ones the system already has from it. Devices cannot be added to a running
+    /// system, so there is a fixed number of them.
+    private var slots: [(path: String, wanted: Set<String>)?] = Array(repeating: nil, count: Machine.slotCount)
+    /// The framework refuses a system with too many devices: 24 of these were refused, 16 accepted.
+    static let slotCount = 16
     private let lock = NSLock()
 
     init(home: String) throws {
@@ -217,10 +224,16 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         ]
         let share = VZVirtioFileSystemDeviceConfiguration(tag: "home")
         share.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: home), readOnly: false))
-        // Folders are added to this one while the system runs (see `share`).
-        let folders = VZVirtioFileSystemDeviceConfiguration(tag: "mac")
-        folders.share = VZMultipleDirectoryShare(directories: [:])
-        cfg.directorySharingDevices = [share, folders]
+        // Each is given a folder while the system runs (see `share`). A device must have one to
+        // start with, so until then it is an empty folder nobody mounts.
+        let nothing = dir.appendingPathComponent("empty")
+        try FileManager.default.createDirectory(at: nothing, withIntermediateDirectories: true)
+        let folders = (0..<Machine.slotCount).map { slot in
+            let device = VZVirtioFileSystemDeviceConfiguration(tag: "mac\(slot)")
+            device.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: nothing, readOnly: true))
+            return device
+        }
+        cfg.directorySharingDevices = [share] + folders
         let console = VZVirtioConsoleDeviceSerialPortConfiguration()
         console.attachment = try VZFileSerialPortAttachment(url: dir.appendingPathComponent("console.log"), append: false)
         cfg.serialPorts = [console]
@@ -302,22 +315,41 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         return "{}"
     }
 
-    func share(_ path: String) -> String {
+    func share(_ path: String, for desktop: String) -> String {
         var isFolder: ObjCBool = false
         guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue else {
             return reply(["error": "\(path) is not a folder on this Mac"])
         }
         lock.lock()
-        if let name = shared.first(where: { $0.value == path })?.key { lock.unlock(); return reply(["name": name]) }
-        let name = "f\(shared.count)"
-        shared[name] = path
-        let all = shared
+        if let slot = slots.firstIndex(where: { $0?.path == path }) {
+            slots[slot]?.wanted.insert(desktop)
+            lock.unlock()
+            return reply(["tag": "mac\(slot)"])
+        }
+        guard let slot = slots.firstIndex(where: { $0 == nil }) else {
+            let held = slots.compactMap { $0?.path }.joined(separator: ", ")
+            lock.unlock()
+            return reply(["error": "the system already has \(Machine.slotCount) folders of this Mac, which is all it can hold: \(held)"])
+        }
+        slots[slot] = (path, [desktop])
         lock.unlock()
         DispatchQueue.main.sync {
-            let device = self.vm.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDevice }.first { $0.tag == "mac" }
-            device?.share = VZMultipleDirectoryShare(directories: all.mapValues { VZSharedDirectory(url: URL(fileURLWithPath: $0), readOnly: false) })
+            let device = self.vm.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDevice }.first { $0.tag == "mac\(slot)" }
+            device?.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: path), readOnly: false))
         }
-        return reply(["name": name])
+        return reply(["tag": "mac\(slot)"])
+    }
+
+    /// Frees the slots only this desktop wanted, and names their folders so the system can let go.
+    func unshare(for desktop: String) -> String {
+        lock.lock()
+        var freed: [String] = []
+        for slot in slots.indices {
+            guard var held = slots[slot], held.wanted.remove(desktop) != nil else { continue }
+            if held.wanted.isEmpty { freed.append(held.path); slots[slot] = nil } else { slots[slot] = held }
+        }
+        lock.unlock()
+        return reply(["freed": freed])
     }
 
     func unexpose(_ port: UInt16) -> String {
@@ -346,8 +378,11 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         case ("expose", let port?): return expose(port)
         case ("unexpose", let port?): return unexpose(port)
         case ("share", _):
-            guard let path = request["path"] as? String else { return #"{"error":"share needs \"path\""}"# }
-            return share(path)
+            guard let path = request["path"] as? String, let desktop = request["for"] as? String else { return #"{"error":"share needs \"path\" and \"for\""}"# }
+            return share(path, for: desktop)
+        case ("unshare", _):
+            guard let desktop = request["for"] as? String else { return #"{"error":"unshare needs \"for\""}"# }
+            return unshare(for: desktop)
         case ("stop", _): return stop()
         default: return #"{"error":"unknown request"}"#
         }
