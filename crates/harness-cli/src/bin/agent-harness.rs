@@ -472,6 +472,23 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
         }
         argv.retain(|a| a != "--open");
         vm::ensure_running()?;
+        // A new desktop's port has to be free on this Mac, where it will be reached, which the
+        // system cannot see. A desktop that is already there keeps the port it has.
+        let fresh = starts && wm_client::vm_desktop_port(name).is_none();
+        if fresh {
+            let at = argv.iter().position(|a| a == "--port");
+            let wanted = match at.and_then(|i| argv.get(i + 1)) {
+                Some(p) => Some(p.parse::<u16>().map_err(|_| format!("Invalid port: {p}"))?),
+                None => None,
+            };
+            let port = wm_client::port_for_new_desktop(wanted)?;
+            if at.is_none() {
+                argv.extend(["--port".into(), port.to_string()]);
+            }
+        } else if let Some(port) = was_here.filter(|_| starts && !argv.iter().any(|a| a == "--port")) {
+            // Should the system start it afresh, it stays where this Mac already reaches it.
+            argv.extend(["--port".into(), port.to_string()]);
+        }
         if let Some(dir) = &folder {
             vm::share(dir, name)?;
         }
@@ -489,7 +506,16 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
             return vm::unexpose(port);
         }
         let port = wm_client::vm_desktop_port(name).ok_or("the desktop started but left no record")?;
-        vm::expose(port)?;
+        if let Err(e) = vm::expose(port) {
+            if fresh {
+                // Not reachable, so not left running.
+                let _ = vm::run(&["wm".into(), "down".into(), "--name".into(), name.into()], std::time::Duration::from_secs(60));
+            }
+            return Err(e);
+        }
+        if fresh {
+            wm_client::forget_others_on_port(name, port);
+        }
         if view {
             open_wm_viewer(name)?;
         }

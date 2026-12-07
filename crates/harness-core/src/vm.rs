@@ -79,6 +79,8 @@ pub fn ensure_running() -> Result<(), String> {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("starting agent-wm-vm: {e}"))?;
+    // A system that is only now starting has no desktops, whatever was recorded before.
+    crate::wm_client::forget_vm_desktops();
     let started = Instant::now();
     while started.elapsed() < START_TIMEOUT {
         if ask(&ping, Duration::from_secs(5)).is_ok() {
@@ -152,5 +154,7 @@ pub fn unexpose(port: u16) -> Result<(), String> {
 
 /// Shuts the system down. Desktops stop; what they installed and saved stays on its disk.
 pub fn stop() -> Result<(), String> {
-    ask(&json!({ "op": "stop" }), Duration::from_secs(30)).map(|_| ())
+    ask(&json!({ "op": "stop" }), Duration::from_secs(30))?;
+    crate::wm_client::forget_vm_desktops();
+    Ok(())
 }

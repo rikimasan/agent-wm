@@ -332,6 +332,36 @@ pub fn vm_desktop_port(name: &str) -> Option<u16> {
     load_record(name).ok().flatten().filter(|rec| rec.vm).map(|rec| rec.port)
 }
 
+/// A port on this machine a new desktop can have: `wanted` if it is free, or else an error; with
+/// none wanted, the first free one from the usual start.
+pub fn port_for_new_desktop(wanted: Option<u16>) -> Result<u16, String> {
+    match wanted {
+        Some(port) => check_port(port).map(|()| port),
+        None => pick_available_port(8088),
+    }
+}
+
+/// Forgets every other desktop recorded on `port`. Called when a desktop has just started there:
+/// the port was free, so whatever else claims it stopped without its record being removed, and
+/// would otherwise be found by anything looking a desktop up by its port.
+pub fn forget_others_on_port(name: &str, port: u16) {
+    for stale in list_records().into_iter().filter(|rec| rec.port == port && rec.name != name) {
+        if let Ok(file) = record_path(&stale.name) {
+            remove_record_files(&file);
+        }
+    }
+}
+
+/// Forgets every desktop recorded in the Mac's Linux system. Called when that system starts or
+/// stops: none of its desktops outlives it.
+pub fn forget_vm_desktops() {
+    for gone in list_records().into_iter().filter(|rec| rec.vm) {
+        if let Ok(file) = record_path(&gone.name) {
+            remove_record_files(&file);
+        }
+    }
+}
+
 /// What a command run inside a desktop printed and returned.
 pub struct DesktopOutput {
     pub code: i32,
@@ -1153,6 +1183,10 @@ pub fn start_wm_session(opts: &StartWmOptions) -> Result<Value, String> {
             let cmds = launch_commands(&fresh, &opts.target)?;
             match launch_backend(&mut fresh, bin.as_deref(), &image, file, opts.project_dir.as_deref(), opts.isolated, opts.no_host_data) {
                 Ok(mut st) => {
+                    // In the Mac's Linux system the port is the Mac's to judge (see `vm`).
+                    if !crate::guest::in_guest() {
+                        forget_others_on_port(name, port);
+                    }
                     for cmd in &cmds {
                         spawn_window(&fresh, cmd, &st, &opts.target)?;
                         st = wm_fetch_state(&fresh.endpoint()?, 3000)?;
