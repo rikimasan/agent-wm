@@ -70,12 +70,14 @@ func pump(from: Int32, to: Int32) {
 /// The system to this Mac. The system's side is always read, whatever this Mac's reader does:
 /// while one of its connections has data nobody takes, the system's socket device stops serving
 /// every other connection too. So what the reader has not taken is held here, and a reader that
-/// falls `behindLimit` behind is cut off.
+/// falls `behindLimit` behind is cut off. Returns once the system's side has ended and everything
+/// held has been written, or the reader is gone.
 func drain(from: Int32, to: Int32) {
     let lock = NSCondition()
     var queue: [Data] = []
     var held = 0
     var done = false
+    var written = false
     Thread.detachNewThread {
         while true {
             lock.lock()
@@ -92,6 +94,7 @@ func drain(from: Int32, to: Int32) {
         }
         shutdown(to, SHUT_WR)
         shutdown(from, SHUT_RD)
+        lock.lock(); written = true; lock.broadcast(); lock.unlock()
     }
     var chunk = [UInt8](repeating: 0, count: 1 << 16)
     while true {
@@ -110,10 +113,13 @@ func drain(from: Int32, to: Int32) {
             }
         }
         let stop = done
-        lock.signal()
+        lock.broadcast()
         lock.unlock()
         if stop { break }
     }
+    lock.lock()
+    while !written { lock.wait() }
+    lock.unlock()
 }
 
 func listenUnix(_ path: String) -> Int32 {
@@ -328,7 +334,9 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
 
 let arguments = CommandLine.arguments
 guard arguments.count == 3, arguments[1] == "--home" else { fail("usage: agent-wm-vm --home <the harness's folder>") }
-let home = URL(fileURLWithPath: arguments[2]).standardizedFileURL.path
+// Used exactly as given: the harness names its folder the same way, and the system mounts it there.
+let home = arguments[2]
+guard home.hasPrefix("/") else { fail("\(home) is not an absolute path") }
 // The kernel's arguments are split at spaces, so the folder's path cannot hold one.
 guard !home.contains(" ") else { fail("\(home) contains a space, which the system's start-up cannot carry") }
 let control = home + "/vm/control.sock"
