@@ -108,6 +108,22 @@ pub fn expose(port: u16) -> Result<(), String> {
     ask(&json!({ "op": "expose", "port": port }), Duration::from_secs(5)).map(|_| ())
 }
 
+/// Gives the system a folder of this Mac, at the path it has here. Folders inside the harness's
+/// own folder are there already.
+pub fn share(dir: &std::path::Path) -> Result<(), String> {
+    let home = std::fs::canonicalize(harness_home()).unwrap_or_else(|_| harness_home());
+    if dir.starts_with(&home) || dir.starts_with(harness_home()) {
+        return Ok(());
+    }
+    let path = dir.to_str().ok_or_else(|| format!("{} is not a path the system can be given", dir.display()))?;
+    let name = ask(&json!({ "op": "share", "path": path }), Duration::from_secs(10))?["name"]
+        .as_str()
+        .ok_or("the helper did not name the shared folder")?
+        .to_string();
+    let out = run(&["mount-shared".into(), name, path.into()], Duration::from_secs(20))?;
+    if out.code == 0 { Ok(()) } else { Err(format!("sharing {path}: {}", out.stderr.trim())) }
+}
+
 /// Stops listening for a port made reachable with `expose`.
 pub fn unexpose(port: u16) -> Result<(), String> {
     ask(&json!({ "op": "unexpose", "port": port }), Duration::from_secs(5)).map(|_| ())

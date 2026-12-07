@@ -42,7 +42,7 @@ fn control_argv(line: &str) -> Result<Vec<String>, String> {
         .and_then(|a| a.iter().map(|v| v.as_str().map(String::from)).collect())
         .ok_or("request needs \"argv\": a list of strings")?;
     match argv.first().map(String::as_str) {
-        Some("ping" | "poweroff" | "load-image") => Ok(argv),
+        Some("ping" | "poweroff" | "load-image" | "mount-shared") => Ok(argv),
         Some(cmd) if FORWARDED.contains(&cmd) => Ok(argv),
         other => Err(format!("not a command the guest runs: {}", other.unwrap_or("(none)"))),
     }
@@ -56,6 +56,7 @@ fn run_forwarded(argv: &[String]) -> Value {
             c.args(["poweroff", "--no-block"]);
             c
         }
+        "mount-shared" => return mount_shared(&argv[1..]),
         "load-image" => {
             let mut c = Command::new("docker");
             c.args(["load", "-i"]).args(&argv[1..]);
@@ -78,6 +79,33 @@ fn run_forwarded(argv: &[String]) -> Value {
             "stderr": String::from_utf8_lossy(&out.stderr),
         }),
         Err(e) => json!({ "code": 1, "stdout": "", "stderr": format!("could not run {}: {e}", argv[0]) }),
+    }
+}
+
+/// Where the Mac's shared folders appear, each under the name the Mac gave it (see vm/guest.nix).
+const SHARED_ROOT: &str = "/run/agent-wm/mac";
+
+/// `mount-shared <name> <path>`: puts a folder the Mac shares at the path it has on the Mac.
+fn mount_shared(args: &[String]) -> Value {
+    let refuse = |why: String| json!({ "code": 2, "stdout": "", "stderr": why });
+    let [name, path] = args else { return refuse("mount-shared takes a name and a path".into()) };
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return refuse(format!("not a shared folder's name: {name}"));
+    }
+    let at = std::path::Path::new(path);
+    if !at.is_absolute() || at.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return refuse(format!("not a path to mount at: {path}"));
+    }
+    if let Err(e) = std::fs::create_dir_all(at) {
+        return refuse(format!("creating {path}: {e}"));
+    }
+    let mounted = Command::new("mountpoint").args(["-q", path]).status().is_ok_and(|s| s.success());
+    if mounted {
+        return json!({ "code": 0, "stdout": "", "stderr": "" });
+    }
+    match Command::new("mount").args(["--bind", &format!("{SHARED_ROOT}/{name}"), path]).output() {
+        Ok(out) => json!({ "code": out.status.code().unwrap_or(1), "stdout": "", "stderr": String::from_utf8_lossy(&out.stderr) }),
+        Err(e) => refuse(format!("could not run mount: {e}")),
     }
 }
 
@@ -152,6 +180,9 @@ mod tests {
         assert!(refused["stderr"].as_str().unwrap().contains("not a command"));
         assert_eq!(control("not json\n")["code"], 2);
         assert_eq!(control("{\"argv\":[]}\n")["code"], 2);
+        assert_eq!(control("{\"argv\":[\"mount-shared\",\"../x\",\"/a\"]}\n")["code"], 2);
+        assert_eq!(control("{\"argv\":[\"mount-shared\",\"f0\",\"/a/../etc\"]}\n")["code"], 2);
+        assert_eq!(control("{\"argv\":[\"mount-shared\",\"f0\",\"relative\"]}\n")["code"], 2);
     }
 
     #[test]

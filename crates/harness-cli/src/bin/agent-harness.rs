@@ -408,26 +408,29 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
     Some((|| {
         let mut argv = args.to_vec();
         let view = args[0] == "open" && !args.iter().any(|a| a == "--no-open");
+        let mut folder = None;
         if args[0] == "open" {
-            // The system sees the harness's own folder and nothing else of this Mac.
+            // The folder is named by its full path, which is where the system will have it too.
             let at = (1..argv.len()).find(|&i| !argv[i].starts_with('-') && !matches!(argv[i - 1].as_str(), "--name" | "--port"));
-            let dir = at.map(|i| argv[i].clone()).ok_or("Name the workspace folder to open")?;
+            let dir = match at {
+                Some(i) => argv[i].clone(),
+                None => env::current_dir().map_err(|e| e.to_string())?.to_string_lossy().into_owned(),
+            };
             let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{dir}: {e}"))?;
-            let home = std::fs::canonicalize(harness_core::harness_home()).map_err(|e| e.to_string())?;
-            if !dir.starts_with(&home) {
-                return Err(format!(
-                    "{} is outside {}: desktops in the Linux system can only open folders inside it for now",
-                    dir.display(),
-                    home.display()
-                ));
+            match at {
+                Some(i) => argv[i] = dir.to_string_lossy().into_owned(),
+                None => argv.insert(1, dir.to_string_lossy().into_owned()),
             }
-            argv[at.unwrap()] = dir.to_string_lossy().into_owned();
             if view {
                 argv.push("--no-open".into());
             }
+            folder = Some(dir);
         }
         argv.retain(|a| a != "--open");
         vm::ensure_running()?;
+        if let Some(dir) = &folder {
+            vm::share(dir)?;
+        }
         let out = vm::run(&argv, std::time::Duration::from_secs(180))?;
         print!("{}", out.stdout);
         if out.code != 0 {

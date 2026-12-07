@@ -9,7 +9,7 @@ let
   '';
   connection = what: {
     serviceConfig = { ExecStart = serve what; StandardInput = "socket"; StandardOutput = "socket"; StandardError = "journal"; };
-    path = [ pkgs.docker pkgs.systemd ];
+    path = [ pkgs.docker pkgs.systemd pkgs.util-linux ];
   };
   listen = port: {
     wantedBy = [ "sockets.target" ];
@@ -54,6 +54,9 @@ in {
       [ -n "$home" ] || { echo "no agentwm.home= on the kernel command line"; exit 1; }
       mkdir -p "$home" /run/agent-wm
       mountpoint -q "$home" || mount -t virtiofs home "$home"
+      # Every other folder the Mac shares appears under here, and is then put at its own path.
+      mkdir -p /run/agent-wm/mac
+      mountpoint -q /run/agent-wm/mac || mount -t virtiofs mac /run/agent-wm/mac
       echo "$home" > /run/agent-wm/home
     '';
   };

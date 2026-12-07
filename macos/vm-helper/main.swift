@@ -8,6 +8,8 @@
 //   {"op":"run","argv":[...]}   run a harness command inside; the system's own answer comes back
 //   {"op":"expose","port":N}    make the system's port N reachable at 127.0.0.1:N on this Mac
 //   {"op":"unexpose","port":N}
+//   {"op":"share","path":"/a/folder"}   give the system a folder of this Mac; answers {"name":"…"},
+//                                 the folder's name under the system's mount of everything shared
 //   {"op":"stop"}               shut the system down; this process then exits
 import Foundation
 import Virtualization
@@ -122,6 +124,11 @@ func drain(from: Int32, to: Int32) {
     lock.unlock()
 }
 
+/// One answer line.
+func reply(_ object: [String: Any]) -> String {
+    String(decoding: (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8), as: UTF8.self)
+}
+
 func listenUnix(_ path: String) -> Int32 {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     var addr = sockaddr_un()
@@ -172,6 +179,8 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     /// Connections to the system stay open only while these objects live.
     private var open: [Int32: VZVirtioSocketConnection] = [:]
     private var exposed: [UInt16: Int32] = [:]
+    /// Folders of this Mac given to the system since it started, by the name each has there.
+    private var shared: [String: String] = [:]
     private let lock = NSLock()
 
     init(home: String) throws {
@@ -207,7 +216,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         ]
         let share = VZVirtioFileSystemDeviceConfiguration(tag: "home")
         share.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: home), readOnly: false))
-        cfg.directorySharingDevices = [share]
+        // Folders are added to this one while the system runs (see `share`).
+        let folders = VZVirtioFileSystemDeviceConfiguration(tag: "mac")
+        folders.share = VZMultipleDirectoryShare(directories: [:])
+        cfg.directorySharingDevices = [share, folders]
         let console = VZVirtioConsoleDeviceSerialPortConfiguration()
         console.attachment = try VZFileSerialPortAttachment(url: dir.appendingPathComponent("console.log"), append: false)
         cfg.serialPorts = [console]
@@ -287,6 +299,24 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         return "{}"
     }
 
+    func share(_ path: String) -> String {
+        var isFolder: ObjCBool = false
+        guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue else {
+            return reply(["error": "\(path) is not a folder on this Mac"])
+        }
+        lock.lock()
+        if let name = shared.first(where: { $0.value == path })?.key { lock.unlock(); return reply(["name": name]) }
+        let name = "f\(shared.count)"
+        shared[name] = path
+        let all = shared
+        lock.unlock()
+        DispatchQueue.main.sync {
+            let device = self.vm.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDevice }.first { $0.tag == "mac" }
+            device?.share = VZMultipleDirectoryShare(directories: all.mapValues { VZSharedDirectory(url: URL(fileURLWithPath: $0), readOnly: false) })
+        }
+        return reply(["name": name])
+    }
+
     func unexpose(_ port: UInt16) -> String {
         lock.lock(); let listener = exposed.removeValue(forKey: port); lock.unlock()
         if let listener { close(listener) }
@@ -312,6 +342,9 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
             return run(argv)
         case ("expose", let port?): return expose(port)
         case ("unexpose", let port?): return unexpose(port)
+        case ("share", _):
+            guard let path = request["path"] as? String else { return #"{"error":"share needs \"path\""}"# }
+            return share(path)
         case ("stop", _): return stop()
         default: return #"{"error":"unknown request"}"#
         }
