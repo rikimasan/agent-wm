@@ -13,6 +13,13 @@ enum Desktop {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agent-harness/desktop", isDirectory: true)
     }
 
+    /// Whether a desktop the app starts runs in the Linux system the harness boots itself, instead
+    /// of on Docker. Kept across launches; a desktop that is already running stays where it is.
+    static var startsInLinuxSystem: Bool {
+        get { UserDefaults.standard.bool(forKey: "startsInLinuxSystem") }
+        set { UserDefaults.standard.set(newValue, forKey: "startsInLinuxSystem") }
+    }
+
     /// The tool inside the app bundle, or the one `AGENT_HARNESS_BIN` names.
     private static func tool() throws -> URL {
         if let inside = Bundle.main.url(forAuxiliaryExecutable: "agent-harness") { return inside }
@@ -30,6 +37,7 @@ enum Desktop {
         var environment = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         environment["PATH"] = "/usr/local/bin:/opt/homebrew/bin:\(home)/.docker/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
+        if startsInLinuxSystem { environment["AGENT_HARNESS_VM"] = "1" }
         process.environment = environment
         let (out, err) = (Pipe(), Pipe())
         process.standardOutput = out

@@ -9,6 +9,8 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 swiftc -O -parse-as-library -framework AppKit macos/*.swift -o "$app/Contents/MacOS/agent-wm-view"
 cp target/release/agent-harness "$app/Contents/MacOS/agent-harness"
+# The program that owns the Linux system desktops can run in; agent-harness looks for it beside itself.
+vm/build-helper.sh "$app/Contents/MacOS" >/dev/null
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

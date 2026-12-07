@@ -54,7 +54,8 @@ AGENT_HARNESS_VM=1 agent-harness open ~/.agent-harness/desktop
 agent-harness vm stop          # desktops stop; the system's data disk keeps what was installed
 ```
 
-The system mounts `~/.agent-harness` at the same path and runs this same harness, so a desktop
+The app has the same choice in its menu ("Start Desktops in the Built-in Linux System"), for
+the next desktop it starts. The system mounts `~/.agent-harness` at the same path and runs this same harness, so a desktop
 is started by the code a Linux host runs. A workspace folder elsewhere on the Mac is shared with the system when a
 desktop opens it. For now building the system still needs Docker, and agents that `blind-check` starts
 still run in the Mac's Docker.

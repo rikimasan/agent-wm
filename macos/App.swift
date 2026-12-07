@@ -323,6 +323,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         view?.show(frame)
     }
 
+    /// Applies the next time a desktop is started: the one on screen stays where it is running.
+    @objc private func toggleLinuxSystem(_ item: NSMenuItem) {
+        Desktop.startsInLinuxSystem.toggle()
+        item.state = Desktop.startsInLinuxSystem ? .on : .off
+    }
+
     /// Only Quit, with no shortcut: ⌘Q is Super+Q in agent-wm and is forwarded like every other key.
     private func installMenu() {
         let appMenu = NSMenu()
@@ -331,6 +337,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Quitting leaves the desktop running, as closing a window onto it should.
             let stop = appMenu.addItem(withTitle: "Stop Desktop and Quit", action: #selector(stopDesktopAndQuit), keyEquivalent: "")
             stop.target = self
+            appMenu.addItem(.separator())
+            let system = appMenu.addItem(withTitle: "Start Desktops in the Built-in Linux System", action: #selector(toggleLinuxSystem(_:)), keyEquivalent: "")
+            system.target = self
+            system.state = Desktop.startsInLinuxSystem ? .on : .off
         }
         let appItem = NSMenuItem()
         appItem.submenu = appMenu

@@ -471,6 +471,10 @@ fn run_in_vm(args: &[String]) -> Option<Result<(), String>> {
             folder = Some(dir);
         }
         argv.retain(|a| a != "--open");
+        if starts && was_here.is_none() {
+            // A desktop of this name running on this Mac itself moves: one name, one desktop.
+            wm_client::stop_wm_session(name)?;
+        }
         vm::ensure_running()?;
         // A new desktop's port has to be free on this Mac, where it will be reached, which the
         // system cannot see. A desktop that is already there keeps the port it has.
